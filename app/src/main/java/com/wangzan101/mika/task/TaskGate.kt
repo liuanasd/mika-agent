@@ -1,0 +1,187 @@
+package com.wangzan101.mika.task
+
+import com.wangzan101.mika.R
+import com.wangzan101.mika.i18n.tr
+import com.wangzan101.mika.core.agent.GateReason
+import com.wangzan101.mika.core.agent.TaskState
+import com.wangzan101.mika.core.safety.gate.TargetAppRestoreFailed
+import com.wangzan101.mika.core.safety.gate.PendingAction
+import com.wangzan101.mika.core.screen.uistate.ScreenPort
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+
+/**
+ * AgentLoop 在每个会改动屏幕的工具之前调用 [pass]。按先后检查:
+ * 1. 手机操作助手不可用 → 暂停,等它恢复且用户点「继续」;
+ * 2. 任务被挪到主屏(用户在主屏打开了这个 App)→ 暂停,用户点「继续」后才把它挪回虚拟屏;
+ *    Mika 不自己判断用户是否用完,避免在用户眼前把 App 抽走;
+ * 3. 屏幕熄灭或锁屏 → 所有手机任务等待用户手动解锁；不调用解锁辅助，恢复后必须重观。
+ * 这三条只在这一步用的是手机(phone 为 true)时才查:网页、沙箱上的步骤不需要助手,不会被挪到主屏,
+ * 也不碰主屏(网页在 App 自己的私有虚拟屏上),熄屏、锁屏时照常开始和继续。
+ * 另外,用户在浏览器页上亲手摸了借给任务的页面([onUserOnPage])→ 不论哪种屏都先停下,用户点「继续」再接着做。
+ * 不碰界面的步骤(模型推理、读屏)不经过这里,照常进行。
+ */
+@Suppress("UNUSED_PARAMETER")
+class TaskGate(
+    private val locked: StateFlow<Boolean>,
+    private val shellAvailable: StateFlow<Boolean>,
+    /** 写操作前同步重读系统锁屏状态，避免熄屏广播尚未处理时放行。 */
+    private val refreshLocked: (() -> Unit)? = null,
+    // Legacy named parameters retained for source compatibility only. Never invoked.
+    unattendedUnlock: (suspend () -> String)? = null,
+    unlockFailureMessage: () -> String = { tr(R.string.trigger_unlock_failed) },
+    recoverUnlockFailure: () -> Boolean = { false },
+    onRecoveryFailure: (String) -> Unit = {},
+    waitForUserAtStart: Boolean = false,
+    private val moveBack: suspend () -> Boolean,
+) {
+    private val movedAway = MutableStateFlow(false)
+    private val userOnPage = MutableStateFlow(false)
+    private val resumes = MutableStateFlow(0)
+    /** 发现被挪走那一刻的点击计数:之后点的「继续」都算数,哪怕 Agent 还没走到 gate。 */
+    @Volatile private var resumesAtMove = 0
+
+    internal fun sensitiveActions(
+        runId: String,
+        directory: java.io.File,
+        journal: com.wangzan101.mika.core.safety.gate.SensitiveActionJournal,
+    ) = com.wangzan101.mika.core.safety.gate.SensitiveActionGate(runId, PendingActionFiles(directory), journal = journal)
+
+    @Volatile private var approvalPreview: ApprovalFrameCapture? = null
+    private val previewLock = Mutex()
+
+    internal fun attachApprovalPreview(screen: ScreenPort) {
+        approvalPreview = ApprovalFrameCapture(screen)
+    }
+
+    internal suspend fun captureApprovalPreview(action: PendingAction, stillWaiting: () -> Boolean): ByteArray? {
+        refreshLocked?.invoke()
+        if (locked.value || !shellAvailable.value || movedAway.value || userOnPage.value ||
+            !stillWaiting() || !previewLock.tryLock()) return null
+        return try {
+            approvalPreview?.capture(action) {
+                refreshLocked?.invoke()
+                !locked.value && shellAvailable.value && !movedAway.value && !userOnPage.value && stillWaiting()
+            }
+        } finally {
+            previewLock.unlock()
+        }
+    }
+
+    fun onTaskMovedAway() {
+        if (!movedAway.value) resumesAtMove = resumes.value
+        movedAway.value = true
+    }
+
+    /** 已发现被挪走、还没挪回:任务服务据此立即显示暂停,不必等到下一个改动屏幕的工具。 */
+    val movedAwayPending: Boolean get() = movedAway.value
+
+    /**
+     * 用户在浏览器页上亲手摸了借给任务的页面(他在操作,Mika 不能同时动):下一个会改动屏幕的工具之前停下,
+     * 等用户点「继续」;任务服务据此立即显示暂停。
+     */
+    fun onUserOnPage() { userOnPage.value = true }
+
+    /** 用户在借出的页面上操作、还没点「继续」。 */
+    val userOnPagePending: Boolean get() = userOnPage.value
+
+    /** 用户点了「继续」。只对点击之后才开始的、或正在进行的暂停有效;用户在页面上操作的那种暂停当场解除。 */
+    fun resume() {
+        resumes.update { it + 1 }
+        userOnPage.value = false
+    }
+
+    /**
+     * 返回 true 表示等待过系统解锁（包括首次等待）；调用方必须作废旧动作并重读屏幕。
+     */
+    suspend fun pass(phone: () -> Boolean = { true }, setWaiting: (TaskState?) -> Unit): Boolean {
+        var needsReobservation = false
+        while (true) {
+            refreshLocked?.invoke()
+            val onPhone = phone()
+            when {
+                userOnPage.value -> {
+                    setWaiting(TaskState.Held(paused(USER_ON_PAGE)))
+                    userOnPage.first { !it }
+                }
+                onPhone && !shellAvailable.value -> {
+                    pauseUntilResume(SHELL_DOWN, setWaiting)
+                }
+                onPhone && locked.value -> {
+                    // Every observed lock cycle invalidates a prepared screen action, including the first.
+                    needsReobservation = true
+                    setWaiting(TaskState.Held(LOCKED))
+                    locked.first { !it }
+                }
+                onPhone && movedAway.value -> {
+                    pauseUntilResume(MOVED_AWAY, setWaiting, seen = resumesAtMove)
+                    try {
+                        while (shellAvailable.value) {
+                            refreshLocked?.invoke()
+                            if (locked.value) {
+                                needsReobservation = true
+                                setWaiting(TaskState.Held(LOCKED))
+                                locked.first { !it }
+                                continue
+                            }
+                            if (moveBack()) break
+                            pauseUntilResume(MOVE_BACK_FAILED, setWaiting)
+                        }
+                    } catch (e: TargetAppRestoreFailed) {
+                        movedAway.value = false
+                        setWaiting(null)
+                        throw e
+                    }
+                    if (shellAvailable.value) movedAway.value = false
+                }
+                else -> {
+                    setWaiting(null)
+                    return needsReobservation
+                }
+            }
+        }
+    }
+
+    /** 要用户在手机上亲手处理一步,处理好了点「继续」(界面上算「要你处理」)。 */
+    suspend fun pauseForUser(why: String, setWaiting: (TaskState?) -> Unit, onHeld: suspend () -> Unit = {}) {
+        val seen = resumes.value
+        setWaiting(TaskState.Held(GateReason("paused", why, resumable = true, needsYou = true)))
+        onHeld()
+        resumes.first { it != seen }
+    }
+
+    /** [seen]:从这个点击计数之后的「继续」才算;默认取当前值(先记下再显示暂停,显示后立刻点的也算)。 */
+    private suspend fun pauseUntilResume(why: String, setWaiting: (TaskState?) -> Unit, seen: Int = resumes.value) {
+        setWaiting(TaskState.Held(paused(why)))
+        resumes.first { it != seen }
+    }
+
+    companion object {
+        /** 锁屏或熄屏:解锁后自动继续(运行记录里记成 waiting_unlock)。 */
+        val LOCKED = GateReason("waiting_unlock")
+
+        /** 暂停,用户点「继续」后才接着做(运行记录里记成 paused,带上原因)。 */
+        fun paused(why: String) = GateReason("paused", why, resumable = true)
+
+        /** 等用户在手机上动一下手(比如在系统的选择框里选一个),动完自动继续(运行记录里记成 waiting_user)。 */
+        fun userStep(why: String) = GateReason("waiting_user", why, needsYou = true)
+
+        /** 系统在用户屏上问打开 [app] 的哪一个时请用户选的那句;名字读不到时不说名字。 */
+        fun pickCopy(app: String?) = app?.let { tr(R.string.gate_pick_app, it) } ?: tr(R.string.gate_pick_system)
+
+        /** 选出来的 [app] 要用户亲手处理时的那句。 */
+        fun finishCopy(app: String?) = app?.let { tr(R.string.gate_finish_app, it) } ?: tr(R.string.gate_finish_unknown)
+
+        val MOVED_AWAY: String get() = tr(R.string.gate_moved_away)
+        val MOVE_BACK_FAILED: String get() = tr(R.string.gate_move_back_failed)
+        val SHELL_DOWN: String get() = tr(R.string.gate_shell_down)
+        /** 用户在浏览器页上亲手操作借给任务的页面时暂停的原因(界面据此认出这种暂停)。 */
+        val USER_ON_PAGE: String get() = tr(R.string.gate_user_on_page)
+    }
+}
+
+/** 无人值守任务无法通过系统锁屏；保留不含凭据的状态码,由任务服务转成有结果通知的失败终态。 */
+internal class UnattendedLockException(message: String, val status: String) : Exception("$message [$status]")

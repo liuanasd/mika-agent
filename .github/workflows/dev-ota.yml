@@ -1,0 +1,402 @@
+name: Mika Dev OTA
+
+# Owner-branch Dev OTA. Verify the deployed Relay before building, reuse the
+# pinned VC88 signing key, and promote only a tested, explicit generation.
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: "Explicit Dev versionCode (89 or higher, greater than the active generation)"
+        required: true
+        type: string
+      relay_sha256:
+        description: "SHA-256 of the already deployed and verified Relay binary"
+        required: true
+        type: string
+      publish:
+        description: "Promote the signed artifact to both verified OTA channels"
+        required: true
+        type: boolean
+        default: false
+      release_status:
+        description: "Set DEV_OTA_READY only after owner release prerequisites pass; never indicates final acceptance"
+        required: true
+        type: choice
+        options:
+          - HOLD
+          - DEV_OTA_READY
+        default: HOLD
+      release_notes:
+        description: "OTA release notes"
+        required: false
+        type: string
+        default: "Mika Dev VC89+"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dev-ota-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify_relay_first:
+    if: github.ref == 'refs/heads/review/mika-v2-rectification-20261212'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Require explicit Dev readiness before a publish run
+        if: ${{ inputs.publish }}
+        env:
+          RELEASE_STATUS: ${{ inputs.release_status }}
+        run: test "$RELEASE_STATUS" = DEV_OTA_READY
+
+      - name: Configure pinned deployment SSH
+        env:
+          SSH_KEY: ${{ secrets.MIKA_VPS_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.MIKA_VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SSH_KEY" && -n "$KNOWN_HOSTS" ]]
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+      - name: Verify the deployed compatible Relay before building an APK
+        env:
+          VPS_HOST: ${{ secrets.MIKA_VPS_HOST }}
+          VPS_USER: ${{ secrets.MIKA_VPS_DEPLOY_USER }}
+          RELAY_SHA: ${{ inputs.relay_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$VPS_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$VPS_USER" != root && -n "$VPS_HOST" ]]
+          [[ "$RELAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 "${VPS_USER}@${VPS_HOST}" \
+            "python3 -I -B - '$RELAY_SHA' '$GITHUB_SHA'" < tools/ci/verify_live_relay.py |
+            python3 -I -B tools/ci/verify_live_relay.py --check-stdin "$RELAY_SHA" "$GITHUB_SHA"
+
+  build_dev_apk:
+    name: Build dev APK
+    needs: verify_relay_first
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      version_code: ${{ steps.ver.outputs.code }}
+      apk_name: ${{ steps.pkg.outputs.name }}
+      apk_sha256: ${{ steps.pkg.outputs.sha256 }}
+      apk_size: ${{ steps.pkg.outputs.size }}
+      version_name: ${{ steps.pkg.outputs.version_name }}
+      build_seconds: ${{ steps.build.outputs.seconds }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      # Cache the Android SDK/NDK so the ~600MB NDK is not re-downloaded every run.
+      - name: Cache Android SDK/NDK
+        uses: actions/cache@v4
+        with:
+          path: /usr/local/lib/android/sdk
+          key: android-sdk-${{ runner.os }}-sdk36-bt35-ndk28c-v1
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358"
+
+      # Separate cache ownership: immutable dependency/NDK data and rolling,
+      # pre-signing Gradle compile outputs must never share an actions/cache key.
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: external
+
+      - name: Cache Gradle dependencies and wrapper
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: dev-ota-gradle-deps-${{ runner.os }}-jdk17-${{ hashFiles('**/*.gradle.kts', '**/*.gradle', '**/gradle-wrapper.properties', '**/*.versions.toml') }}
+          restore-keys: dev-ota-gradle-deps-${{ runner.os }}-jdk17-
+
+      - name: Cache NDK .cxx intermediates
+        uses: actions/cache@v4
+        with:
+          path: |
+            app/.cxx
+            core/.cxx
+          key: cxx-${{ runner.os }}-ndk28c-${{ hashFiles('**/CMakeLists.txt', '**/*.cmake', 'app/src/main/cpp/**', 'core/src/main/cpp/**') }}
+          restore-keys: |
+            cxx-${{ runner.os }}-ndk28c-
+
+      - name: Stamp the exact source revision into the signed Dev package
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain)"
+          STAMP=app/src/debug/assets/mika-build/git_sha.txt
+          test ! -e "$STAMP"
+          install -d -m 755 "$(dirname "$STAMP")"
+          printf '%s\n' "$GITHUB_SHA" > "$STAMP"
+
+      - name: Resolve explicit versionCode
+        id: ver
+        env:
+          VC: ${{ inputs.version_code }}
+        run: |
+          set -euo pipefail
+          [[ "$VC" =~ ^[1-9][0-9]{1,9}$ ]]
+          (( VC >= 89 && VC <= 2147483647 ))
+          sed -i -E "s/^([[:space:]]*versionCode = )[0-9]+/\1${VC}/" app/build.gradle.kts
+          grep -nE "versionCode = ${VC}" app/build.gradle.kts
+          echo "code=${VC}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore rolling Gradle compile outputs
+        id: gradle_compile_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: dev-ota-gradle-compile-${{ runner.os }}-jdk17-sdk36-ndk28c-${{ github.sha }}-vc${{ steps.ver.outputs.code }}
+          restore-keys: dev-ota-gradle-compile-${{ runner.os }}-jdk17-sdk36-ndk28c-
+
+      - name: Warm and measure Dev Kotlin compilation without signing
+        id: compile
+        env:
+          MIKA_VPS_UPDATE_BASE: ${{ secrets.MIKA_VPS_UPDATE_BASE }}
+        run: |
+          set -euo pipefail
+          START_TS=$(date +%s)
+          ./gradlew :app:compileDebugKotlin -PdevInstall --build-cache --parallel --stacktrace --console=plain \
+            -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
+            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
+          echo "seconds=$(($(date +%s) - START_TS))" >> "$GITHUB_OUTPUT"
+
+      - name: Save rolling Gradle compile outputs before signing
+        if: steps.gradle_compile_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.gradle/caches/build-cache-1
+          key: ${{ steps.gradle_compile_cache.outputs.cache-primary-key }}
+
+      # Fixed development signing key. The same key every run => seamless OTA overwrite
+      # after the first one-time reinstall. Never commit the keystore; it lives in Secrets.
+      - name: Install fixed dev keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.MIKA_DEV_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "${KEYSTORE_B64}" ]; then
+            echo "::error::MIKA_DEV_KEYSTORE_B64 secret is required for a stable OTA signer."
+            exit 1
+          fi
+          mkdir -p "${HOME}/.android"
+          printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${HOME}/.android/debug.keystore"
+          chmod 600 "${HOME}/.android/debug.keystore"
+
+      - name: Build dev APK with timing
+        id: build
+        env:
+          MIKA_VPS_UPDATE_BASE: ${{ secrets.MIKA_VPS_UPDATE_BASE }}
+        # The app module's Kotlin IR + JVM codegen needs a large heap; the 3g default
+        # OOMs during ASM frame analysis. The 16GB runner comfortably gives the Kotlin
+        # daemon 8g (Gradle itself 2g). Injected signing properties force AGP to use the
+        # fixed keystore installed above (runner-default debug key must never leak in).
+        run: |
+          set -euo pipefail
+          START_TS=$(date +%s)
+          ./gradlew :app:assembleDebug -PdevInstall --build-cache --parallel --stacktrace --console=plain \
+            -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
+            -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m" \
+            -Pandroid.injected.signing.store.file="${HOME}/.android/debug.keystore" \
+            -Pandroid.injected.signing.store.password=android \
+            -Pandroid.injected.signing.key.alias=androiddebugkey \
+            -Pandroid.injected.signing.key.password=android
+          END_TS=$(date +%s)
+          echo "seconds=$((END_TS - START_TS))" >> "$GITHUB_OUTPUT"
+
+      - name: Package and verify manifest metadata
+        id: pkg
+        env:
+          VC: ${{ steps.ver.outputs.code }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          NAME="Mika-Dev-${GITHUB_SHA::7}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/${NAME}"
+          test "$(unzip -p "dist/${NAME}" assets/mika-build/git_sha.txt)" = "$GITHUB_SHA"
+          SIZE=$(stat -c%s "dist/${NAME}")
+          SUM=$(sha256sum "dist/${NAME}" | cut -d' ' -f1)
+          AAPT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/35.0.0/aapt"
+          BADGING=$("$AAPT" dump badging "dist/${NAME}")
+          grep -Eq "^native-code: .*'arm64-v8a'" <<< "$BADGING"
+          PACKAGE_LINE=$(printf '%s\n' "$BADGING" | sed -n '/^package: /p')
+          [[ "$PACKAGE_LINE" == *"name='com.wangzan101.mika.dev'"* ]]
+          [[ "$PACKAGE_LINE" == *"versionCode='$VC'"* ]]
+          VN=$(printf '%s\n' "$PACKAGE_LINE" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          [[ "$VN" =~ ^[a-zA-Z0-9._-]{1,24}$ ]]
+          echo "name=${NAME}" >> "$GITHUB_OUTPUT"
+          echo "size=${SIZE}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SUM}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${VN}" >> "$GITHUB_OUTPUT"
+          printf 'APK_OK %s versionCode=%s versionName=%s size=%s sha256=%s\n' "$NAME" "$VC" "$VN" "$SIZE" "$SUM"
+
+      - name: Verify fixed VC88 signer cert
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ secrets.MIKA_DEV_SIGNER_SHA256 }}
+        run: |
+          set -euo pipefail
+          PIN=be3a31fffe937464a5aa5e65b253a01fa100bb4eb3e002fee343d5a8affc6590
+          test "$EXPECTED_SIGNER_SHA256" = "$PIN"
+          APKSIGNER="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/35.0.0/apksigner"
+          SIGNER=$("$APKSIGNER" verify --print-certs "dist/${{ steps.pkg.outputs.name }}" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}')
+          test "$SIGNER" = "$PIN"
+          echo "SIGNER_OK $SIGNER"
+
+      - name: Upload built APK artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: dev-apk-${{ steps.ver.outputs.code }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Step summary
+        run: |
+          {
+            echo "## Mika Dev build"
+            echo "- git_sha: $GITHUB_SHA"
+            echo "- versionCode: ${{ steps.ver.outputs.code }}"
+            echo "- sha256: ${{ steps.pkg.outputs.sha256 }}"
+            echo "- size: ${{ steps.pkg.outputs.size }}"
+            echo "- compile_seconds: ${{ steps.compile.outputs.seconds }}"
+            echo "- build_seconds: ${{ steps.build.outputs.seconds }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish_dev_ota:
+    name: Publish dev OTA
+    needs: build_dev_apk
+    if: ${{ inputs.publish && inputs.release_status == 'DEV_OTA_READY' && github.ref == 'refs/heads/review/mika-v2-rectification-20261212' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Download built APK
+        uses: actions/download-artifact@v4
+        with:
+          name: dev-apk-${{ needs.build_dev_apk.outputs.version_code }}
+          path: dist/
+
+      # apksigner lives in build-tools; only this small package is needed here.
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: "build-tools;35.0.0"
+      - name: Put apksigner on PATH
+        run: echo "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools/35.0.0" >> "$GITHUB_PATH"
+
+      - name: Verify the downloaded artifact again
+        env:
+          EXPECTED_SIGNER_SHA256: ${{ secrets.MIKA_DEV_SIGNER_SHA256 }}
+          APK_NAME: ${{ needs.build_dev_apk.outputs.apk_name }}
+          EXPECTED_APK_SHA256: ${{ needs.build_dev_apk.outputs.apk_sha256 }}
+        run: |
+          set -euo pipefail
+          PIN=be3a31fffe937464a5aa5e65b253a01fa100bb4eb3e002fee343d5a8affc6590
+          test "$EXPECTED_SIGNER_SHA256" = "$PIN"
+          printf '%s  %s\n' "$EXPECTED_APK_SHA256" "dist/$APK_NAME" | sha256sum --check --status
+          SIGNER=$(apksigner verify --print-certs "dist/$APK_NAME" | awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}')
+          test "$SIGNER" = "$PIN"
+          test "$(unzip -p "dist/$APK_NAME" assets/mika-build/git_sha.txt)" = "$GITHUB_SHA"
+
+      - name: Configure pinned deployment SSH
+        env:
+          SSH_KEY: ${{ secrets.MIKA_VPS_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.MIKA_VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SSH_KEY" && -n "$KNOWN_HOSTS" ]]
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 644 ~/.ssh/known_hosts
+      - name: Promote one generation and verify both external endpoints
+        env:
+          VPS_HOST: ${{ secrets.MIKA_VPS_HOST }}
+          VPS_USER: ${{ secrets.MIKA_VPS_DEPLOY_USER }}
+          RELAY_SHA: ${{ inputs.relay_sha256 }}
+          VC: ${{ needs.build_dev_apk.outputs.version_code }}
+          VN: ${{ needs.build_dev_apk.outputs.version_name }}
+          SIZE: ${{ needs.build_dev_apk.outputs.apk_size }}
+          SUM: ${{ needs.build_dev_apk.outputs.apk_sha256 }}
+          NAME: ${{ needs.build_dev_apk.outputs.apk_name }}
+          NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          [[ "$VPS_USER" =~ ^[a-z_][a-z0-9_-]*$ && "$VPS_USER" != root && -n "$VPS_HOST" ]]
+          [[ "$RELAY_SHA" =~ ^[0-9a-f]{64}$ ]]
+          OPTS=(-o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10)
+          HOST="${VPS_USER}@${VPS_HOST}"
+          PIN_DIR="/srv/mika-public-ota/releases/41a7dfff23d299b41d8efc3b93f38bec9a0855fc3ddcf507a11f55efa0ba1998"
+          PIN_NAME="Mika-v0.6.0-arm64-p-41a7dfff23d2.apk"
+          ORIGIN="https://mika.endpoint.mika.invalid:8091"
+          PRIMARY="$ORIGIN/api/v1/app/latest"
+          MIRROR="https://direct.mika.invalid/mika-relay/ota/latest.json"
+          PIN_URL="$ORIGIN/api/v1/app/apk/$PIN_NAME"
+          RELAY_DIR="/mika-relay/ota"
+          OPS="companions/relay/ops"
+          export PIN_NAME PIN_URL
+          verify() {
+            python3 "$OPS/verify_dev_ota.py" --primary "$PRIMARY" --mirror "$MIRROR" --download-url "$PIN_URL" "$@"
+          }
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          ssh "${OPTS[@]}" "$HOST" \
+            "python3 -I -B - '$RELAY_SHA' '$GITHUB_SHA'" < tools/ci/verify_live_relay.py |
+            python3 -I -B tools/ci/verify_live_relay.py --check-stdin "$RELAY_SHA" "$GITHUB_SHA"
+          verify > dist/live-before.json
+          python3 - <<'PY_OTA'
+          import json, os
+          before = json.load(open("dist/live-before.json", encoding="utf-8"))
+          vc = int(os.environ["VC"])
+          if vc <= max(88, before["versionCode"]):
+              raise SystemExit("versionCode must exceed the current public release")
+          obj = {"versionCode": vc, "versionName": os.environ["VN"], "min_supported_versionCode": 80,
+                 "release_notes": os.environ.get("NOTES", ""), "sha256": os.environ["SUM"],
+                 "size": int(os.environ["SIZE"]), "filename": os.environ["PIN_NAME"],
+                 "apk_download_url": os.environ["PIN_URL"]}
+          with open("dist/latest.json", "w", encoding="utf-8") as fp:
+              json.dump(obj, fp, ensure_ascii=False, separators=(",", ":"))
+          PY_OTA
+          REMOTE=$(ssh "${OPTS[@]}" "$HOST" "mktemp -d '$RELAY_DIR/.upload.XXXXXXXX'")
+          [[ "$REMOTE" =~ ^/mika-relay/ota/\.upload\.[a-zA-Z0-9]{8}$ ]]
+          cleanup() { ssh "${OPTS[@]}" "$HOST" "rm -f '$REMOTE/artifact.apk' '$REMOTE/latest.json' '$REMOTE/pointer.py'; rmdir '$REMOTE'" || true; }
+          trap cleanup EXIT
+          scp "${OPTS[@]}" "dist/$NAME" "$HOST:$REMOTE/artifact.apk"
+          scp "${OPTS[@]}" dist/latest.json "$HOST:$REMOTE/latest.json"
+          scp "${OPTS[@]}" "$OPS/dev_ota_pointer.py" "$HOST:$REMOTE/pointer.py"
+          RUN="python3 '$REMOTE/pointer.py' --ota-root '$RELAY_DIR' --static-root '$PIN_DIR' --apk-name '$PIN_NAME' --public-origin '$ORIGIN'"
+          ssh "${OPTS[@]}" "$HOST" "$RUN publish --apk '$REMOTE/artifact.apk' --manifest '$REMOTE/latest.json'" > dist/promotion.json
+          read -r OLD NEW < <(python3 -c 'import json; d=json.load(open("dist/promotion.json")); print(d["previous"],d["current"])')
+          [[ "$OLD" =~ ^[1-9][0-9]{0,9}-[0-9a-f]{64}$ && "$NEW" =~ ^[1-9][0-9]{0,9}-[0-9a-f]{64}$ ]]
+          if ! verify --version "$VC" --sha256 "$SUM" --size "$SIZE" --download-apk; then
+            ssh "${OPTS[@]}" "$HOST" "$RUN rollback --expected '$NEW' --previous '$OLD'"
+            verify > dist/live-restored.json
+            cmp dist/live-before.json dist/live-restored.json
+            exit 1
+          fi
+          echo "DUAL_PUBLIC_MANIFEST_OK public_apk_sha256_verified=true git=$GITHUB_SHA vc=$VC vn=$VN sha256=$SUM size=$SIZE relay_sha256=$RELAY_SHA"

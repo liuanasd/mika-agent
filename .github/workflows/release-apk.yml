@@ -1,0 +1,266 @@
+name: Build & Publish Mika APK
+
+on:
+  push:
+    tags: ['v*']
+    branches: ['release/v0.5.0-ota-candidate']
+  workflow_dispatch:
+    inputs:
+      approved_sha:
+        description: Exact commit SHA to validate and sign
+        required: true
+        type: string
+      publish:
+        description: Publish the verified signed APK after complete CI
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pin:
+    name: Verify explicit release target
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check selected commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          APPROVED_SHA: ${{ inputs.approved_sha }}
+        run: |
+          set -euo pipefail
+          [[ "$APPROVED_SHA" =~ ^[a-f0-9]{40}$ && "$APPROVED_SHA" == "$GITHUB_SHA" ]] || {
+            echo "::error::The selected branch has moved or does not match the requested commit."
+            exit 1
+          }
+  validate:
+    name: Full CI before release
+    needs: pin
+    uses: ./.github/workflows/ci.yml
+  build-apk:
+    needs: validate
+    name: Build Mika APK
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/release/v0.5.0-ota-candidate' && github.event.head_commit.message == 'Release Mika 0.5.0 to the official update channel')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-provider: basic
+
+      - name: Pin the approved release identity before signing
+        id: identity
+        shell: bash
+        env:
+          APPROVED_CODE: ${{ vars.MIKA_RELEASE_VERSION_CODE }}
+        run: |
+          set -euo pipefail
+          APP_ID=$(sed -nE 's/^[[:space:]]*applicationId = "([^"]+)"[[:space:]]*$/\1/p' app/build.gradle.kts)
+          VERSION=$(sed -nE 's/^[[:space:]]*versionName = "([^"]+)"[[:space:]]*$/\1/p' app/build.gradle.kts)
+          CODE=$(sed -nE 's/^[[:space:]]*versionCode = ([0-9]+)[[:space:]]*$/\1/p' app/build.gradle.kts)
+          [[ "$APP_ID" == com.wangzan101.mika && "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ ! "$APPROVED_CODE" =~ ^[1-9][0-9]{0,9}$ || "$CODE" != "$APPROVED_CODE" ]] || (( CODE > 2100000000 )); then
+            echo "::error::MIKA_RELEASE_VERSION_CODE must approve the exact Android versionCode."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF" != "refs/tags/v$VERSION" ]]; then
+            echo "::error::The selected tag does not name this release version."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/heads/release/v0.5.0-ota-candidate ]]; then
+            [[ "$VERSION" == 0.5.0 ]]
+          fi
+          if [[ "$VERSION" == 0.5.0 ]]; then
+            [[ "$CODE" == 68 && ( "$GITHUB_REF" == refs/heads/release/v0.5.0-ota-candidate || "$GITHUB_REF" == refs/tags/v0.5.0 ) ]]
+          elif (( CODE <= 83 )); then
+            echo "::error::New releases require an approved versionCode above the frozen 83 baseline."
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Configure Release Signing
+        id: signing
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.MIKA_RELEASE_KEYSTORE_B64 }}
+          STORE_PASS: ${{ secrets.MIKA_RELEASE_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.MIKA_RELEASE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.MIKA_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE_B64" && -n "$STORE_PASS" && -n "$KEY_ALIAS" && -n "$KEY_PASS" ]]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "${RUNNER_TEMP}/aura-release.jks"
+            echo "keystore_path=${RUNNER_TEMP}/aura-release.jks" >> "$GITHUB_OUTPUT"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Missing MIKA_RELEASE_* secrets; no substitute APK will be built."
+            exit 1
+          fi
+
+      - name: Assemble APK
+        shell: bash
+        env:
+          MIKA_VPS_UPDATE_BASE: ${{ secrets.MIKA_VPS_UPDATE_BASE }}
+          MIKA_RELEASE_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
+          MIKA_RELEASE_STORE_PASSWORD: ${{ secrets.MIKA_RELEASE_STORE_PASSWORD }}
+          MIKA_RELEASE_KEY_ALIAS: ${{ secrets.MIKA_RELEASE_KEY_ALIAS }}
+          MIKA_RELEASE_KEY_PASSWORD: ${{ secrets.MIKA_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ./gradlew :app:assembleRelease :app:verifyReleaseMikarun --stacktrace
+
+      - name: Prepare only the two requested APKs
+        id: pkg
+        shell: bash
+        env:
+          VERSION: ${{ steps.identity.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir dist
+          LABEL="v$VERSION"
+          IS_TAG="false"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then IS_TAG="true"; fi
+          echo "label=$LABEL" >> "$GITHUB_OUTPUT"
+          echo "is_tag=$IS_TAG" >> "$GITHUB_OUTPUT"
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk "dist/Mika-${LABEL}-arm64.apk"
+          cp app/build/outputs/apk/release/app-universal-release.apk "dist/Mika-${LABEL}.apk"
+
+      - name: Verify both release APK signers, package, version and approved versionCode
+        shell: bash
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.MIKA_RELEASE_CERT_SHA256 }}
+          VERSION: ${{ steps.identity.outputs.version }}
+          CODE: ${{ steps.identity.outputs.version_code }}
+        run: |
+          set -euo pipefail
+          EXPECTED=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          if [[ ! "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Set MIKA_RELEASE_CERT_SHA256 to the trusted release certificate SHA-256."
+            exit 1
+          fi
+          if [[ "$VERSION" == 0.5.0 ]]; then
+            [[ "$EXPECTED" == 4f285a285f6a5e048ed4a5b39e36ed5b8ed17b1206c981aaeb8188ece10ac0ad ]]
+          fi
+          TOOLS="${ANDROID_HOME}/build-tools/35.0.0"
+          SUPERVISOR=$(cat app/build/reports/mikarun/release.sha256)
+          [[ "$SUPERVISOR" =~ ^[0-9a-f]{64}$ ]]
+          cd dist
+          APKS=("Mika-v${VERSION}-arm64.apk" "Mika-v${VERSION}.apk")
+          for APK in "${APKS[@]}"; do
+            [[ -f "$APK" && ! -L "$APK" ]]
+            # Check the final staged files, not only the build directory.
+            launcher=$(unzip -p "$APK" lib/arm64-v8a/libmikarun.so | sha256sum | cut -d' ' -f1)
+            [[ "$launcher" == "$SUPERVISOR" ]] || { echo "::error::stale launcher in $APK"; exit 1; }
+            BADGING=$("$TOOLS/aapt" dump badging "$APK")
+            identity=$(head -n 1 <<< "$BADGING")
+            if [[ "$identity" != "package: name='com.wangzan101.mika' versionCode='$CODE' versionName='$VERSION'"* ]]; then
+              echo "::error::APK package/version mismatch for $APK."
+              exit 1
+            fi
+            signer=$("$TOOLS/apksigner" verify --print-certs "$APK" | sed -nE 's/^Signer #[0-9]+ certificate SHA-256 digest: ([0-9a-fA-F]{64})$/\1/p' | tr '[:upper:]' '[:lower:]')
+            if [[ "$signer" != "$EXPECTED" ]]; then
+              echo "::error::Unexpected release signer for $APK."
+              exit 1
+            fi
+            printf '%s: com.wangzan101.mika %s (%s), signer %s\n' "$APK" "$VERSION" "$CODE" "$signer"
+          done
+          sha256sum "${APKS[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mika-APK-${{ steps.pkg.outputs.label }}-${{ github.sha }}
+          path: |
+            dist/Mika-${{ steps.pkg.outputs.label }}-arm64.apk
+            dist/Mika-${{ steps.pkg.outputs.label }}.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.pkg.outputs.label }}"
+          SIGNED="${{ steps.signing.outputs.signed }}"
+          if [[ "${{ steps.pkg.outputs.is_tag }}" == "true" ]]; then
+            TITLE="Aura ${TAG}"
+            HEADING="Signed release \`${TAG}\` (\`${GITHUB_SHA::7}\`). Download \`Mika-${TAG}-arm64.apk\` (recommended for modern Android) or \`Mika-${TAG}.apk\` (universal)."
+          else
+            TITLE="Mika Latest Build"
+            if [[ "$SIGNED" == "true" ]]; then
+              HEADING="Auto-built **signed release** APK from \`main\` (\`${GITHUB_SHA::7}\`). Supports direct in-app over-the-air updates."
+            else
+              HEADING="Auto-built APK from \`main\` (\`${GITHUB_SHA::7}\`). Download \`Mika-latest.apk\` directly on Android."
+            fi
+          fi
+
+          RELEASE_NOTES=$(cat <<EOF
+          ${HEADING}
+
+          ### Remote Compute Sandbox (BYO-VPS One-Line Install)
+          Run on your Linux VPS (as root) to enable the isolated SSH-forwarded compute sandbox (\`127.0.0.1:18765\`, gVisor / hardened Docker):
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/liuanasd/mika/main/sandbox-server/install.sh | sudo bash
+          \`\`\`
+
+          Then scan or paste the printed \`aura-sandbox://v1?...\` pairing string in **Settings › Advanced & Experimental › Compute Sandbox**.
+          EOF
+          )
+
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          ASSETS=("dist/Mika-${TAG}-arm64.apk" "dist/Mika-${TAG}.apk" dist/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; leaving its verified files and notes unchanged."
+          else
+            if [[ "${{ steps.pkg.outputs.is_tag }}" == "true" ]]; then
+              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --latest
+            else
+              gh release create "$TAG" "${ASSETS[@]}" --title "$TITLE" --notes "$RELEASE_NOTES" --prerelease
+            fi
+          fi
+
+      - name: Publish pinned signed release on explicit request
+        if: (github.event_name == 'workflow_dispatch' && inputs.publish) || ((github.event_name == 'push' && github.ref == 'refs/heads/release/v0.5.0-ota-candidate' && github.event.head_commit.message == 'Release Mika 0.5.0 to the official update channel') && steps.pkg.outputs.label == 'v0.5.0')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.pkg.outputs.label }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::Release $TAG already exists; refusing to replace it."
+            exit 1
+          fi
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref' | grep -Fx "refs/tags/$TAG" >/dev/null; then
+            (cd dist && sha256sum -c SHA256SUMS.txt)
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "Mika $TAG" --latest \
+              --notes "Signed APKs verified against the trusted release certificate; source commit: $GITHUB_SHA." \
+              "dist/Mika-${TAG}-arm64.apk" "dist/Mika-${TAG}.apk" dist/SHA256SUMS.txt
+          else
+            echo "::error::Tag $TAG already exists; release must use a fresh version tag."
+            exit 1
+          fi

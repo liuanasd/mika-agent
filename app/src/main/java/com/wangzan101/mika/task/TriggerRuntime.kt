@@ -1,0 +1,394 @@
+package com.wangzan101.mika.task
+
+import com.wangzan101.mika.i18n.tr
+import android.app.AlarmManager
+import android.app.Notification
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
+import android.util.Log
+import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.R
+import com.wangzan101.mika.chat.ConversationStore
+import com.wangzan101.mika.core.agent.Turn
+import com.wangzan101.mika.ui.MainActivity
+import com.wangzan101.mika.core.trigger.Scheduled
+import com.wangzan101.mika.core.trigger.TriggerDefinition
+import com.wangzan101.mika.core.trigger.TriggerEngine
+import com.wangzan101.mika.core.trigger.ConditionOutcome
+import com.wangzan101.mika.core.trigger.TriggerSnapshot
+import com.wangzan101.mika.core.trigger.TriggerWindowState
+import com.wangzan101.mika.core.trigger.rescheduledTo
+import com.wangzan101.mika.core.trigger.EditedSchedule
+import com.wangzan101.mika.core.trigger.afterCheck
+import com.wangzan101.mika.core.trigger.conditionCheckGoal
+import com.wangzan101.mika.core.trigger.revertFire
+import com.wangzan101.mika.core.run.PauseFlag
+import com.wangzan101.mika.settings.FeatureFlags
+import com.wangzan101.mika.settings.MikaPause
+import java.io.File
+import java.time.ZoneId
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+
+/** 安卓闹钟的薄壳；时间与去重由持久化 TriggerStore 决定，闹钟广播可以重复来。 */
+object TriggerRuntime {
+    private var recovered = false
+    /** 存下并布置闹钟;系统没准许准时闹钟(到点可能不准时或起不来)时引导用户去开一次,结果里照实说有没有提示到。 */
+    @Synchronized fun schedule(context: Context, definition: TriggerDefinition, replaceExisting: Boolean = false): Scheduled {
+        val store = store(context)
+        if (replaceExisting) check(store.edit(definition)) { tr(R.string.trigger_deleted) }
+        else store.upsert(definition)
+        var usedExactAlarm: Boolean? = null
+        engine(context, store) { at -> usedExactAlarm = arm(context, at) }.rearm(System.currentTimeMillis())
+        val suspended = FeatureFlags.get(context).schedulesSuspended()
+        val granted = usedExactAlarm ?: canScheduleExactly(context)
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        // 只有通知真的发出去了才算提示过;没发出去下次再试
+        val notified = !suspended && definition.enabled && ExactAlarmGuide.shouldPrompt(granted, prefs.getBoolean(PROMPTED, false)) && promptExactAlarm(context)
+        if (notified) prefs.edit().putBoolean(PROMPTED, true).apply()
+        return Scheduled(granted, notified, suspended)
+    }
+
+    /** 模型编辑仍限本对话；在同一锁内复核后保存，不能把已删除或换了归属的计划写回来。 */
+    @Synchronized fun edit(context: Context, threadId: String, id: String,
+        change: (TriggerDefinition) -> TriggerDefinition): EditedSchedule? {
+        val current = store(context).get(id)?.takeIf { it.threadId == threadId } ?: return null
+        val plan = change(current)
+        if (plan.id != id || plan.threadId != threadId) return null
+        return EditedSchedule(plan, schedule(context, plan, replaceExisting = true))
+    }
+
+    /** 系统的「闹钟和提醒」授权页(安卓 12 起)。 */
+    fun exactAlarmSettings(context: Context): Intent =
+        Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${context.packageName}"))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    /** 第一次没有权限就建了定时任务:发一条通知,点开就是授权页(任务在后台跑,不直接跳页面)。返回通知有没有发出去。 */
+    private fun promptExactAlarm(context: Context): Boolean {
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        if (!notifications.areNotificationsEnabled()) return false
+        TaskService.ensureChannels(context)
+        val open = PendingIntent.getActivity(context, PROMPTED.hashCode(), exactAlarmSettings(context),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return runCatching { notifications.notify(PROMPTED.hashCode(), Notification.Builder(context, TaskService.CHANNEL_RESULT)
+            .setSmallIcon(R.drawable.ic_notification).setContentTitle(ExactAlarmGuide.TITLE)
+            .setContentText(ExactAlarmGuide.BODY).setStyle(Notification.BigTextStyle().bigText(ExactAlarmGuide.BODY))
+            .setContentIntent(open).setAutoCancel(true).build()) }
+            .onFailure { Log.w("MikaTrigger", "exact alarm prompt failed", it) }.isSuccess
+    }
+
+    @Synchronized fun rearm(context: Context) {
+        if (FeatureFlags.get(context).schedulesSuspended()) arm(context, null)
+        else engine(context, store(context)).rearm(System.currentTimeMillis())
+    }
+
+    /** 完全退出时只撤系统闹钟,不改计划与待处理账本;下次打开 App 由 [rearm] 接着排。 */
+    @Synchronized fun suspendAlarms(context: Context) = arm(context, null)
+
+    @Synchronized fun fire(context: Context) {
+        // 已发出的广播可能晚于退出到达:不要认领时段,也不要发提醒,重新打开后仍可按原账本恢复
+        val flags = FeatureFlags.get(context)
+        if (flags.quitRequested()) {
+            if (!flags.quitKeepsSchedules()) {
+                arm(context, null)
+                return
+            }
+            // 定时任务跑完后自动退出的:下一个定时任务到点,Mika 自己恢复再开跑
+            com.wangzan101.mika.MikaQuit.resumeForSchedule(context)
+        }
+        engine(context, store(context)).fire(System.currentTimeMillis())
+    }
+
+    /** 设备时区变化后,跟随旧设备时区的当地时间计划重算到新时区;显式钉了其他时区的不动。没有基线(首次使用)就只记下当前时区。 */
+    @Synchronized fun syncTimeZone(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val current = ZoneId.systemDefault().id
+        val previous = prefs.getString(KEY_DEVICE_ZONE, null)
+        prefs.edit().putString(KEY_DEVICE_ZONE, current).apply()
+        if (previous == null || previous == current) return
+        engine(context, store(context)).rezone(System.currentTimeMillis(), previous, ZoneId.of(current))
+    }
+
+    @Synchronized fun delivered(context: Context, key: String, runId: String? = null) {
+        val store = store(context)
+        if (store.windows().none { it.key == key && (it.state == TriggerWindowState.Dispatched ||
+                it.state == TriggerWindowState.ActionDispatched) }) return
+        persistDelivery(context, store, key, runId)
+        store.mark(key, TriggerWindowState.Delivered)
+        store.retireDeliveredOneShots()
+        engine(context, store).rearm(System.currentTimeMillis())
+    }
+
+    @Synchronized fun actionFailed(context: Context, key: String, reason: String) {
+        val store = store(context)
+        if (store.windows().none { it.key == key }) return
+        store.mark(key, TriggerWindowState.Failed, reason.take(160))
+        engine(context, store).rearm(System.currentTimeMillis())
+    }
+
+    /** 暂停期间到了任务服务门口的时段(派发后、开跑前用户暂停了):记成「因暂停跳过」,恢复后不补跑。 */
+    @Synchronized fun skippedPaused(context: Context, key: String) {
+        val store = store(context)
+        if (store.windows().none { it.key == key }) return
+        store.mark(key, TriggerWindowState.Skipped, PauseFlag.REASON)
+        engine(context, store).rearm(System.currentTimeMillis())
+    }
+
+    @Synchronized fun interrupted(context: Context, key: String, reason: String) {
+        val store = store(context)
+        if (!store.mark(key, TriggerWindowState.Unknown, reason)) return
+        reportUncertain(context)
+        engine(context, store).rearm(System.currentTimeMillis())
+    }
+
+    /** The service can stop after a result is persisted while outcome judging still runs in the app scope. */
+    @Synchronized fun recoverAfterServiceStop(context: Context) {
+        val store = store(context)
+        recoverActive(context, store, "task service stopped before result confirmation")
+        rearm(context)
+    }
+
+    @Synchronized fun checked(context: Context, key: String, goal: String, threadId: String, outcome: ConditionOutcome) {
+        val store = store(context)
+        val window = store.windows().firstOrNull { it.key == key && it.state == TriggerWindowState.Dispatched } ?: return
+        if (outcome is ConditionOutcome.Error) {
+            store.mark(window.key, TriggerWindowState.Failed, outcome.reason)
+            return
+        }
+        outcome as ConditionOutcome.Checked
+        // 检查办完时用户已暂停:不执行动作,也不记这次检查的结论(恢复后的下一次检查照常比较)
+        if (MikaPause.get(context).paused() || FeatureFlags.get(context).schedulesSuspended()) {
+            store.mark(window.key, TriggerWindowState.Skipped, PauseFlag.REASON)
+            return
+        }
+        val trigger = store.get(window.triggerId) ?: return
+        if (trigger.threadId != threadId || trigger.goal != goal || trigger.conditionGoal == null) {
+            store.mark(key, TriggerWindowState.Skipped, "schedule binding changed")
+            return
+        }
+        val decision = trigger.afterCheck(outcome, System.currentTimeMillis(), slotMs = window.dueAtMs)
+        store.upsert(decision.next)
+        if (!decision.fire) {
+            store.mark(window.key, TriggerWindowState.Skipped, decision.reason)
+            return
+        }
+        if (!store.mark(window.key, TriggerWindowState.ActionDispatched)) return
+        try { TaskService.startTrigger(context, goal, threadId, key, null, null, trigger.preauthorizedCallNumber) }
+        catch (e: Exception) { reportStartFailure(context, store, trigger, window.key, e, before = trigger) }
+    }
+
+    @Synchronized fun list(context: Context): List<TriggerDefinition> = store(context).all()
+
+    /** 这个计划在 [key] 这一次之前接连失败了几次,见 [com.wangzan101.mika.core.trigger.failureStreakBefore]。 */
+    @Synchronized fun failureStreakBefore(context: Context, key: String): Int = com.wangzan101.mika.core.trigger.failureStreakBefore(store(context).windows(), key)
+
+    fun canScheduleExactly(context: Context): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.S ||
+        context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+
+    @Synchronized fun snapshot(context: Context): TriggerSnapshot = store(context).let {
+        TriggerSnapshot(it.all(), it.windows())
+    }
+
+    /** 暂停或恢复;改不了(没有这个计划、恢复跑过的一次性计划)时返回 false,见 [TriggerEngine.setEnabled]。 */
+    @Synchronized fun setEnabled(context: Context, id: String, enabled: Boolean): Boolean =
+        store(context).let { engine(context, it).setEnabled(id, enabled, System.currentTimeMillis()) }
+
+    @Synchronized fun remove(context: Context, id: String) {
+        val store = store(context)
+        store.remove(id)
+        engine(context, store).rearm(System.currentTimeMillis())
+    }
+
+    @Synchronized fun reschedule(context: Context, id: String, nextAtMs: Long) {
+        val store = store(context)
+        store.get(id)?.let { trigger ->
+            store.upsert(trigger.rescheduledTo(nextAtMs))
+        }
+        engine(context, store).rearm(System.currentTimeMillis())
+    }
+
+    @Synchronized fun runNow(context: Context, id: String) {
+        val store = store(context)
+        val trigger = store.get(id) ?: error(tr(R.string.trigger_deleted))
+        if (MikaPause.get(context).paused() || FeatureFlags.get(context).schedulesSuspended())
+            error(tr(R.string.pause_blocked_plan))
+        val window = store.claimNow(id, System.currentTimeMillis()) ?: error(tr(R.string.trigger_busy))
+        if (!store.mark(window.key, TriggerWindowState.Dispatched)) error(tr(R.string.trigger_busy))
+        try {
+            if (trigger.reminderText != null) deliverReminder(context, store, trigger, window.key)
+            else TaskService.startTrigger(context, trigger.goal, trigger.threadId, window.key,
+                trigger.conditionCheckGoal(ZoneId.systemDefault()), trigger.conditionGoal, trigger.preauthorizedCallNumber)
+        } catch (e: Exception) {
+            reportStartFailure(context, store, trigger, window.key, e)
+            throw e
+        } finally {
+            engine(context, store).rearm(System.currentTimeMillis())
+        }
+    }
+
+    private fun store(context: Context): FileTriggerStore {
+        val store = FileTriggerStore(File(context.filesDir, "triggers-v3.json"))
+        if (!recovered) {
+            recoverActive(context, store, "process restarted before result was confirmed")
+            recovered = true
+        }
+        return store
+    }
+
+    private fun recoverActive(context: Context, store: FileTriggerStore, reason: String) {
+        var interrupted = false
+        store.windows().filter { it.state in setOf(
+            TriggerWindowState.Claimed, TriggerWindowState.Dispatched, TriggerWindowState.ActionDispatched,
+        ) }.forEach {
+            // A crash can fall between notification delivery and the receipt.
+            // Do not play a reminder again or act on a stale model request.
+            if (store.mark(it.key, TriggerWindowState.Unknown, reason)) interrupted = true
+        }
+        if (interrupted) reportUncertain(context)
+    }
+
+    private fun engine(context: Context, store: FileTriggerStore,
+        scheduleAlarm: (Long?) -> Unit = { at -> arm(context, at) }) = TriggerEngine(store,
+        scheduleAlarm, isIdle = { !((context.applicationContext as MikaApp).taskState.busy.value) },
+        paused = MikaPause.get(context)) { trigger, window ->
+            if (trigger.reminderText != null) deliverReminder(context, store, trigger, window.key)
+            else try { TaskService.startTrigger(context, trigger.goal, trigger.threadId, window.key,
+                    trigger.conditionCheckGoal(ZoneId.systemDefault()), trigger.conditionGoal, trigger.preauthorizedCallNumber) }
+                catch (e: Exception) { reportStartFailure(context, store, trigger, window.key, e); throw e }
+        }
+
+    private fun deliverReminder(context: Context, store: FileTriggerStore, trigger: TriggerDefinition, key: String) {
+        val text = trigger.reminderText ?: return
+        val conversations = ConversationStore.shared(context)
+        val runId = "reminder:$key"
+        if (conversations.turns(trigger.threadId).none { it.runId == runId }) {
+            conversations.append(trigger.threadId, Turn(trigger.goal, text, "succeeded", runId = runId))
+        }
+        persistDelivery(context, store, key, runId)
+        notifyLocal(context, trigger.threadId, key, tr(R.string.trigger_reminder), text)
+        store.mark(key, TriggerWindowState.Delivered)
+        store.retireDeliveredOneShots()
+    }
+
+    @Synchronized internal fun deliveryReceipt(context: Context, key: String): TriggerDeliveryReceipt? =
+        receiptHistory(context)[key]
+
+    private fun receiptHistory(context: Context): Map<String, TriggerDeliveryReceipt> {
+        val file = File(context.filesDir, "trigger-delivery-history-v1.json")
+        if (!file.exists()) return emptyMap()
+        return kotlinx.serialization.json.Json.decodeFromString(file.readText())
+    }
+
+    private fun persistDelivery(context: Context, store: FileTriggerStore, key: String, runId: String?) {
+        val window = store.windows().firstOrNull { it.key == key } ?: return
+        val history = receiptHistory(context)
+        if (key in history) return
+        val power = context.getSystemService(android.os.PowerManager::class.java)
+        val lock = context.getSystemService(android.app.KeyguardManager::class.java)
+        val receipt = TriggerDeliveryReceipt(window.triggerId, window.claimedAtMs, System.currentTimeMillis(),
+            runId, power.isInteractive, lock.isDeviceLocked)
+        val updated = (history + (key to receipt)).entries.toList().takeLast(512).associate { it.toPair() }
+        val file = File(context.filesDir, "trigger-delivery-history-v1.json")
+        check(com.wangzan101.mika.core.workspace.AtomicFiles.write(file, kotlinx.serialization.json.Json.encodeToString(updated),
+            durable = true, move = com.wangzan101.mika.core.workspace.AtomicFiles.Move.Atomic)) { "Could not persist trigger delivery history" }
+    }
+
+    private fun reportStartFailure(context: Context, store: FileTriggerStore, trigger: TriggerDefinition,
+        key: String, error: Exception, before: TriggerDefinition? = null) {
+        val message = tr(R.string.trigger_not_started_body)
+        Log.w("MikaTrigger", "scheduled task could not start", error)
+        store.mark(key, TriggerWindowState.Failed, tr(R.string.trigger_start_failed))
+        if (before != null) store.get(trigger.id)?.let { store.upsert(it.revertFire(before)) }
+        val conversations = ConversationStore.shared(context)
+        val runId = "schedule-failed:$key"
+        if (conversations.turns(trigger.threadId).none { it.runId == runId }) {
+            conversations.append(trigger.threadId, Turn(trigger.goal, message, "failed", runId = runId))
+        }
+        notifyLocal(context, trigger.threadId, key, tr(R.string.trigger_not_started), message)
+    }
+
+    private fun reportUncertain(context: Context) {
+        // A recovered schedule must not recreate a deleted conversation,
+        // replay a goal into the next model context or deep-link across users.
+        runCatching { RecoveryNotice.Scheduled.post(context, scheduled = true) }
+            .onFailure { Log.w("MikaTrigger", "could not post local recovery notice") }
+    }
+
+    private fun notifyLocal(context: Context, threadId: String, key: String, title: String, text: String) {
+        val notifications = context.getSystemService(NotificationManager::class.java)
+        TaskService.ensureChannels(context)
+        val open = PendingIntent.getActivity(context, key.hashCode(),
+            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(MainActivity.EXTRA_OPEN_CONVERSATION, threadId),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        if (notifications.areNotificationsEnabled()) {
+            runCatching { notifications.notify(key.hashCode(), Notification.Builder(context, TaskService.resultChannel(context, scheduled = true))
+                .setSmallIcon(R.drawable.ic_notification).setContentTitle(title)
+                .setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
+                .setContentIntent(open).setAutoCancel(true).applyScheduledQuietHours(context).build()) }
+                .onFailure { Log.w("MikaTrigger", "reminder notification failed", it) }
+        }
+    }
+
+    private fun arm(context: Context, atMs: Long?): Boolean? {
+        val alarms = context.getSystemService(AlarmManager::class.java)
+        val intent = Intent(context, TriggerAlarmReceiver::class.java).setAction(ACTION)
+        val pending = PendingIntent.getBroadcast(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val at = atMs?.takeUnless { FeatureFlags.get(context).schedulesSuspended() }
+        if (at == null) {
+            alarms.cancel(pending)
+            return null
+        }
+        // Android replaces the previous alarm for the same PendingIntent. Don't cancel it first:
+        // a scheduling failure must not silently remove an unrelated pending wake-up.
+        return armWithExactFallback(canScheduleExactly(context),
+            exact = { alarms.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending) },
+            inexact = { alarms.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pending) },
+            onExactDenied = { Log.w("MikaTrigger", "exact alarm permission changed while scheduling", it) })
+    }
+
+    private const val ACTION = "com.wangzan101.mika.task.TRIGGER_ALARM"
+    private const val PREFS = "triggers"
+    private const val PROMPTED = "exact_alarm_prompted"
+    private const val KEY_DEVICE_ZONE = "device_timezone"
+}
+
+@kotlinx.serialization.Serializable
+internal data class TriggerDeliveryReceipt(
+    val planId: String,
+    val actualTriggerTime: Long,
+    val deliveredAtMs: Long,
+    val runId: String?,
+    val isInteractive: Boolean,
+    val isDeviceLocked: Boolean,
+)
+
+/** 准时闹钟权限的引导:没开时只主动提醒一次,之后在定时任务页一直写明。 */
+object ExactAlarmGuide {
+    val TITLE: String get() = tr(R.string.trigger_alarm_title)
+    val BODY: String get() = tr(R.string.trigger_alarm_body)
+
+    fun shouldPrompt(granted: Boolean, prompted: Boolean): Boolean = !granted && !prompted
+}
+
+/** 闹钟广播的 goAsync 期间系统替 App 撑着 CPU;派发到任务服务那一段由 [TriggerHandoffWake] 接着撑。 */
+class TriggerAlarmReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != "com.wangzan101.mika.task.TRIGGER_ALARM") return
+        val pending = goAsync()
+        CoroutineScope(Dispatchers.IO).launch {
+            try { TriggerRuntime.fire(context.applicationContext) }
+            catch (e: Exception) { Log.e("MikaTrigger", "alarm dispatch failed", e) }
+            finally { pending.finish() }
+        }
+    }
+}

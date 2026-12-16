@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "id": "mika.translate",
+  "name": "页面离线分段",
+  "version": "1.2.0",
+  "kind": "capability",
+  "minApp": "0.6.3",
+  "author": "Mika",
+  "description": "仅在手机本地将获准处理的非敏感文本切段、标注语言，返回原文段落。不是离线翻译模型，不联网、不接收密钥。结果会返回当前对话。",
+  "permissions": [
+    "run-scripts"
+  ],
+  "tools": [
+    {
+      "name": "translate",
+      "description": "Split approved non-sensitive text locally into numbered source segments. Returns mode=segments only, never translations. No network or fallback service. Output returns to the current conversation.",
+      "script": "scripts/translate.sh",
+      "timeoutSec": 120,
+      "risk": "external",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Non-sensitive text approved for the current conversation."
+          },
+          "target": {
+            "type": "string",
+            "description": "Optional language label only, e.g. English or 简体中文."
+          },
+          "chunk": {
+            "type": "string",
+            "description": "Approximate source segment length: 200 to 6000, default 1800."
+          }
+        },
+        "required": [
+          "text"
+        ]
+      }
+    },
+    {
+      "name": "translate_languages",
+      "description": "Show offline segmentation language-label help. No translation service is used.",
+      "script": "scripts/translate_languages.sh",
+      "timeoutSec": 20,
+      "risk": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "translate_setup",
+      "description": "Show local segmentation requirements and limitations. Online translation has been retired.",
+      "script": "scripts/translate_setup.sh",
+      "timeoutSec": 20,
+      "risk": "read",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    }
+  ],
+  "skills": [
+    {
+      "name": "page-translate",
+      "path": "skills/page-translate",
+      "display": "页面离线分段"
+    }
+  ]
+}

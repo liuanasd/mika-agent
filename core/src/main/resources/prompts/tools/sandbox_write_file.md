@@ -1,0 +1,1 @@
+Proactively write, overwrite, or append (`append: true`) a UTF-8 script, data file, or document source inside the remote compute sandbox's session /workspace directory (relative path under /workspace; path traversal is blocked). Use `sandbox_edit_file` for targeted edits on existing scripts.

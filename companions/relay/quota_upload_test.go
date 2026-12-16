@@ -1,0 +1,95 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+)
+
+func TestClosedRegistrationInviteTopupAndRunUpload(t *testing.T) {
+	const owner = "test-owner-secret-long-enough-for-a-fixture"
+	const host = "relay.example.test"
+	const fp = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	dir := t.TempDir()
+	db, err := openControlStore(context.Background(), filepath.Join(dir, "control.db"), owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.db.Close()
+	g := newGateway("https://"+host, owner, nil)
+	g.control = newControlPlane(db, owner, g.base, dir, nil)
+	call := func(method, path, bearer, proof string, body any, want int) map[string]any {
+		t.Helper()
+		var wire []byte
+		if body != nil {
+			wire, _ = json.Marshal(body)
+		}
+		r := httptest.NewRequest(method, "https://"+host+path, bytes.NewReader(wire))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Mika-Version-Code", "80")
+		if bearer != "" {
+			r.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		if proof != "" {
+			r.Header.Set("X-Mika-Device-Fingerprint", proof)
+		}
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, r)
+		if rec.Code != want {
+			t.Fatalf("%s %s: want %d, got %d: %s", method, path, want, rec.Code, rec.Body.String())
+		}
+		out := map[string]any{}
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return out
+	}
+	post := http.MethodPost
+	// v4.4 C02-2: registration is open only to a verified key challenge; a bare
+	// fingerprint body still writes nothing.
+	reg := map[string]any{"device_fingerprint": fp, "client_version_code": 80}
+	bare := call(post, "/api/v1/auth/register", "", "", reg, 400)
+	if bare["error"].(map[string]any)["code"] != "INVALID_DEVICE_KEY" {
+		t.Fatalf("unverified registration was not refused: %v", bare)
+	}
+	var devices int
+	if err := db.db.QueryRow("SELECT COUNT(*) FROM control_devices").Scan(&devices); err != nil || devices != 0 {
+		t.Fatalf("closed registration wrote %d devices: %v", devices, err)
+	}
+	token := fixtureTokenV44("q")
+	seedDeviceV44(t, db, "dev-quota", "u-quota", "default", fp, token, 10)
+	call(http.MethodGet, "/api/v1/auth/device", token, fp, nil, 200)
+	// Invite top-up retired together with the invite system (C02-1).
+	call(post, "/api/v1/auth/topup", token, fp, map[string]any{"invite_code": "retired"}, 404)
+	call(http.MethodGet, "/api/v1/auth/device", token, fp, nil, 200)
+
+	// Only the closed LegacyRunMetadata projection is eligible for archival.
+	const runID = "20261211-122034-ptmn5j"
+	const events = `{"type":"observed_metadata","place":{"kind":"app","name":"com.android.settings"}}`
+	upload := map[string]any{"run_id": runID, "run": map[string]any{
+		"id": runID, "startedAtMs": 1, "endedAtMs": 2, "outcome": "failed", "steps": 49,
+	}, "events": events}
+	call(post, "/api/v1/telemetry/runs", token, fp, upload, 200)
+	call(post, "/api/v1/telemetry/runs", token, fp, upload, 200)
+	var n int
+	var pkg, stored string
+	if err := db.db.QueryRow("SELECT COUNT(*) FROM control_run_uploads").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("upload rows %d: %v", n, err)
+	}
+	if err := db.db.QueryRow("SELECT package_name,events FROM control_run_uploads").Scan(&pkg, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if pkg != "com.android.settings" || stored != events {
+		t.Fatal("only the Settings marker may be archived")
+	}
+	if _, err := g.control.distillUpload(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	_ = db.db.QueryRow("SELECT worker_status FROM control_run_uploads").Scan(&status)
+	if status != "ineligible" {
+		t.Fatalf("without workflow want ineligible, got %s", status)
+	}
+}

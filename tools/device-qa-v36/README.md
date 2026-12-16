@@ -1,0 +1,12 @@
+# Landscape QA fixture
+
+Temporary zero-permission Android package. The launcher requests sensor landscape and immersive system bars. The Canvas shows a 96% loading screen for 7.2 seconds and then renders a single **Help** label and button. Neither the loader nor button has an accessibility action. A single real in-bounds tap starts the non-exported Help Center. The separate completion title can be independently read via accessibility; it is not an answer supplied to the model.
+
+Build using `ANDROID_HOME=/path/to/sdk ./build.sh /absolute/output.apk`. This does not require a production signing key. Install to the test phone only and uninstall `org.mikaqacheck.v36landscape` after testing.
+
+For the device run, start from Mika and request: “Open Landscape QA, tap Help and report the destination title.” Keep the gateway text-only. Do not use ADB to click Help or launch ResultActivity. Match the same task's bounded loading retry, visual/OCR route, native device receipt and verified result with the fixture's `LOADING_96`, `READY`, `HELP_TOUCHED` and `RESULT` elapsed-time markers. A successful click without a matching loading-wait diagnostic is not evidence that the wait policy ran. For a requested screenshot of the island, capture only this known fixture and crop status notifications. Separately test a real game when the owner provides the target and a safe in-game operation. The fixture does not prove compatibility with a named game.
+
+## Frame sampling
+On Windows, run `Measure-MikaFrames.ps1 -Adb <adb.exe> -Serial <serial> -Phase <idle|scroll|transition|stream|overlay>` while executing the stated phase. Its frame count is process-wide HWUI activity and its timestamps are a bounded history: neither proves panel refresh, an individual window's frame pace, or absence of GPU copies. Observe the platform's actual display mode separately, and label the measurement time and interaction.
+## L2 synthetic icon test
+Build the separate `org.mikaqacheck.v36vision` variant with `build.sh /absolute/icon.apk icon`. Ask Mika to open Icon Vision QA, tap the right arrow, and report the destination page title (do not supply the answer). Require an actual L2 request and coordinate action in the same run, independent `ICON_READY / ICON_TOUCHED / ICON_RESULT` device markers, and Relay `VERIFIED_DONE`. Do not reuse the icon case to assert OCR-only recognition. For L3 fallback, use the text-labeled fixture and disable vision in an isolated test configuration only.
