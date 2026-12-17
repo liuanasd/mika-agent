@@ -10,8 +10,8 @@ on:
         required: true
         type: string
       relay_sha256:
-        description: "SHA-256 of the already deployed and verified Relay binary"
-        required: true
+        description: "SHA-256 of the already deployed Relay (required only for publish)"
+        required: false
         type: string
       publish:
         description: "Promote the signed artifact to both verified OTA channels"
@@ -52,9 +52,26 @@ jobs:
         if: ${{ inputs.publish }}
         env:
           RELEASE_STATUS: ${{ inputs.release_status }}
-        run: test "$RELEASE_STATUS" = DEV_OTA_READY
+          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
+          MIKA_CLOUD_API_ORIGIN: ${{ github.event.repository.visibility == 'private' && secrets.MIKA_CLOUD_API_ORIGIN || '' }}
+          MIKA_CLOUD_DIRECT_ORIGIN: ${{ github.event.repository.visibility == 'private' && secrets.MIKA_CLOUD_DIRECT_ORIGIN || '' }}
+          MIKA_MCP_RELAY_ORIGIN: ${{ github.event.repository.visibility == 'private' && secrets.MIKA_MCP_RELAY_ORIGIN || '' }}
+        run: |
+          set -euo pipefail
+          if [[ "$REPO_VISIBILITY" != private ]]; then
+            echo "::error::Legacy Dev OTA requires a private repository; keep the existing generation in place."
+            exit 1
+          fi
+          test "$RELEASE_STATUS" = DEV_OTA_READY
+          for origin in "$MIKA_CLOUD_API_ORIGIN" "$MIKA_CLOUD_DIRECT_ORIGIN" "$MIKA_MCP_RELAY_ORIGIN"; do
+            [[ "$origin" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]] || {
+              echo "::error::The three private Dev endpoint Secrets must be HTTPS origins."
+              exit 1
+            }
+          done
 
       - name: Configure pinned deployment SSH
+        if: ${{ inputs.publish }}
         env:
           SSH_KEY: ${{ secrets.MIKA_VPS_DEPLOY_KEY }}
           KNOWN_HOSTS: ${{ secrets.MIKA_VPS_KNOWN_HOSTS }}
@@ -67,6 +84,7 @@ jobs:
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           chmod 644 ~/.ssh/known_hosts
       - name: Verify the deployed compatible Relay before building an APK
+        if: ${{ inputs.publish }}
         env:
           VPS_HOST: ${{ secrets.MIKA_VPS_HOST }}
           VPS_USER: ${{ secrets.MIKA_VPS_DEPLOY_USER }}
@@ -164,26 +182,33 @@ jobs:
 
       - name: Restore rolling Gradle compile outputs
         id: gradle_compile_cache
+        if: github.event.repository.visibility == 'public'
         uses: actions/cache/restore@v4
         with:
           path: ~/.gradle/caches/build-cache-1
-          key: dev-ota-gradle-compile-${{ runner.os }}-jdk17-sdk36-ndk28c-${{ github.sha }}-vc${{ steps.ver.outputs.code }}
-          restore-keys: dev-ota-gradle-compile-${{ runner.os }}-jdk17-sdk36-ndk28c-
+          key: dev-ota-gradle-public-v2-${{ runner.os }}-jdk17-sdk36-ndk28c-${{ github.sha }}-vc${{ steps.ver.outputs.code }}
+          restore-keys: dev-ota-gradle-public-v2-${{ runner.os }}-jdk17-sdk36-ndk28c-
 
       - name: Warm and measure Dev Kotlin compilation without signing
         id: compile
         env:
-          MIKA_VPS_UPDATE_BASE: ${{ secrets.MIKA_VPS_UPDATE_BASE }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
+          MIKA_CLOUD_API_ORIGIN: ${{ github.event.repository.visibility == 'private' && inputs.publish && secrets.MIKA_CLOUD_API_ORIGIN || '' }}
+          MIKA_CLOUD_DIRECT_ORIGIN: ${{ github.event.repository.visibility == 'private' && inputs.publish && secrets.MIKA_CLOUD_DIRECT_ORIGIN || '' }}
+          MIKA_MCP_RELAY_ORIGIN: ${{ github.event.repository.visibility == 'private' && inputs.publish && secrets.MIKA_MCP_RELAY_ORIGIN || '' }}
+          MIKA_VPS_UPDATE_BASE: ${{ github.event.repository.visibility == 'private' && inputs.publish && secrets.MIKA_VPS_UPDATE_BASE || '' }}
         run: |
           set -euo pipefail
           START_TS=$(date +%s)
-          ./gradlew :app:compileDebugKotlin -PdevInstall --build-cache --parallel --stacktrace --console=plain \
+          CACHE_FLAG=--no-build-cache
+          if [[ "$REPO_VISIBILITY" == public ]]; then CACHE_FLAG=--build-cache; fi
+          ./gradlew :app:compileDebugKotlin -PdevInstall "$CACHE_FLAG" --parallel --stacktrace --console=plain \
             -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
             -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m"
           echo "seconds=$(($(date +%s) - START_TS))" >> "$GITHUB_OUTPUT"
 
       - name: Save rolling Gradle compile outputs before signing
-        if: steps.gradle_compile_cache.outputs.cache-hit != 'true'
+        if: github.event.repository.visibility == 'public' && steps.gradle_compile_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           path: ~/.gradle/caches/build-cache-1
@@ -207,7 +232,11 @@ jobs:
       - name: Build dev APK with timing
         id: build
         env:
-          MIKA_VPS_UPDATE_BASE: ${{ secrets.MIKA_VPS_UPDATE_BASE }}
+          REPO_VISIBILITY: ${{ github.event.repository.visibility }}
+          MIKA_CLOUD_API_ORIGIN: ${{ github.event.repository.visibility == 'private' && inputs.publish && secrets.MIKA_CLOUD_API_ORIGIN || '' }}
+          MIKA_CLOUD_DIRECT_ORIGIN: ${{ github.event.repository.visibility == 'private' && inputs.publish && secrets.MIKA_CLOUD_DIRECT_ORIGIN || '' }}
+          MIKA_MCP_RELAY_ORIGIN: ${{ github.event.repository.visibility == 'private' && inputs.publish && secrets.MIKA_MCP_RELAY_ORIGIN || '' }}
+          MIKA_VPS_UPDATE_BASE: ${{ github.event.repository.visibility == 'private' && inputs.publish && secrets.MIKA_VPS_UPDATE_BASE || '' }}
         # The app module's Kotlin IR + JVM codegen needs a large heap; the 3g default
         # OOMs during ASM frame analysis. The 16GB runner comfortably gives the Kotlin
         # daemon 8g (Gradle itself 2g). Injected signing properties force AGP to use the
@@ -215,7 +244,9 @@ jobs:
         run: |
           set -euo pipefail
           START_TS=$(date +%s)
-          ./gradlew :app:assembleDebug -PdevInstall --build-cache --parallel --stacktrace --console=plain \
+          CACHE_FLAG=--no-build-cache
+          if [[ "$REPO_VISIBILITY" == public ]]; then CACHE_FLAG=--build-cache; fi
+          ./gradlew :app:assembleDebug -PdevInstall "$CACHE_FLAG" --parallel --stacktrace --console=plain \
             -Pkotlin.daemon.jvmargs="-Xmx8g -XX:MaxMetaspaceSize=1g" \
             -Dorg.gradle.jvmargs="-Xmx2g -XX:MaxMetaspaceSize=768m" \
             -Pandroid.injected.signing.store.file="${HOME}/.android/debug.keystore" \
@@ -287,7 +318,7 @@ jobs:
   publish_dev_ota:
     name: Publish dev OTA
     needs: build_dev_apk
-    if: ${{ inputs.publish && inputs.release_status == 'DEV_OTA_READY' && github.ref == 'refs/heads/review/mika-v2-rectification-20261212' }}
+    if: ${{ github.event.repository.visibility == 'private' && inputs.publish && inputs.release_status == 'DEV_OTA_READY' && github.ref == 'refs/heads/review/mika-v2-rectification-20261212' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -323,6 +354,7 @@ jobs:
           test "$(unzip -p "dist/$APK_NAME" assets/mika-build/git_sha.txt)" = "$GITHUB_SHA"
 
       - name: Configure pinned deployment SSH
+        if: ${{ inputs.publish }}
         env:
           SSH_KEY: ${{ secrets.MIKA_VPS_DEPLOY_KEY }}
           KNOWN_HOSTS: ${{ secrets.MIKA_VPS_KNOWN_HOSTS }}
@@ -339,6 +371,8 @@ jobs:
           VPS_HOST: ${{ secrets.MIKA_VPS_HOST }}
           VPS_USER: ${{ secrets.MIKA_VPS_DEPLOY_USER }}
           RELAY_SHA: ${{ inputs.relay_sha256 }}
+          ORIGIN: ${{ secrets.MIKA_CLOUD_API_ORIGIN }}
+          MIRROR_ORIGIN: ${{ secrets.MIKA_CLOUD_DIRECT_ORIGIN }}
           VC: ${{ needs.build_dev_apk.outputs.version_code }}
           VN: ${{ needs.build_dev_apk.outputs.version_name }}
           SIZE: ${{ needs.build_dev_apk.outputs.apk_size }}
@@ -353,9 +387,10 @@ jobs:
           HOST="${VPS_USER}@${VPS_HOST}"
           PIN_DIR="/srv/mika-public-ota/releases/41a7dfff23d299b41d8efc3b93f38bec9a0855fc3ddcf507a11f55efa0ba1998"
           PIN_NAME="Mika-v0.6.0-arm64-p-41a7dfff23d2.apk"
-          ORIGIN="https://mika.endpoint.mika.invalid:8091"
+          [[ "$ORIGIN" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]]
+          [[ "$MIRROR_ORIGIN" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]{1,5})?$ ]]
           PRIMARY="$ORIGIN/api/v1/app/latest"
-          MIRROR="https://direct.mika.invalid/mika-relay/ota/latest.json"
+          MIRROR="$MIRROR_ORIGIN/mika-relay/ota/latest.json"
           PIN_URL="$ORIGIN/api/v1/app/apk/$PIN_NAME"
           RELAY_DIR="/mika-relay/ota"
           OPS="companions/relay/ops"

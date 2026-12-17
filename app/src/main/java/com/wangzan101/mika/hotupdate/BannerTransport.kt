@@ -1,5 +1,6 @@
 package com.wangzan101.mika.hotupdate
 
+import com.wangzan101.mika.core.cloud.CloudEndpointDefaults
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -14,7 +15,7 @@ internal object BannerTransport {
     }
 
     internal val request = Request.Builder()
-        .url("https://direct.mika.invalid/api/v1/resources/status-banner/v2")
+        .url("${CloudEndpointDefaults.DIRECT}/api/v1/resources/status-banner/v2")
         .header("Accept", "application/json").header("Accept-Encoding", "identity").get().build()
 
     fun fetch() = client.newCall(request).execute().use(::read)

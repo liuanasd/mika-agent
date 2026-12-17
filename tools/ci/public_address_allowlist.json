@@ -1,0 +1,155 @@
+{
+  "app/src/androidTest/java/com/wangzan101/mika/cap/sandbox/MikarunDeviceTest.kt": {
+    "ipv4": [
+      "1.0.0.1",
+      "1.1.1.1",
+      "223.5.5.5"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "app/src/androidTest/java/com/wangzan101/mika/ui/OtlpSendDeviceTest.kt": {
+    "ipv4": [
+      "8.8.8.8"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "app/src/main/java/com/wangzan101/mika/calls/CallPolicy.kt": {
+    "ipv4": [
+      "1.2.6.1"
+    ],
+    "reason": "provider model identifier (not an address)"
+  },
+  "app/src/main/java/com/wangzan101/mika/calls/VolcRealtimeProtocol.kt": {
+    "ipv4": [
+      "1.2.6.1"
+    ],
+    "reason": "provider model identifier (not an address)"
+  },
+  "app/src/main/java/com/wangzan101/mika/cap/sandbox/AndroidSandbox.kt": {
+    "ipv4": [
+      "1.1.1.1",
+      "8.8.8.8"
+    ],
+    "reason": "fallback resolver service addresses"
+  },
+  "app/src/main/java/com/wangzan101/mika/cap/web/cdp/DesktopProfile.kt": {
+    "ipv4": [
+      "24.0.0.0"
+    ],
+    "reason": "browser version (not an address)"
+  },
+  "app/src/main/java/com/wangzan101/mika/cap/web/cdp/WebDevtools.kt": {
+    "ipv4": [
+      "120.0.0.0"
+    ],
+    "reason": "browser version (not an address)"
+  },
+  "app/src/test/java/com/wangzan101/mika/about/DiagnosticsTest.kt": {
+    "ipv4": [
+      "1.2.3.4"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "app/src/test/java/com/wangzan101/mika/calls/VolcRealtimeClientTest.kt": {
+    "ipv4": [
+      "1.2.6.1"
+    ],
+    "reason": "provider model identifier (not an address)"
+  },
+  "app/src/test/java/com/wangzan101/mika/cap/web/cdp/WebCdpPureTest.kt": {
+    "ipv4": [
+      "99.0.0.0"
+    ],
+    "reason": "browser version (not an address)"
+  },
+  "app/src/test/java/com/wangzan101/mika/record/OtlpSenderTest.kt": {
+    "ipv4": [
+      "8.8.8.8"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "app/src/test/java/com/wangzan101/mika/settings/McpServerStoreTest.kt": {
+    "ipv4": [
+      "8.8.8.8"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "companions/relay/gateway_test.go": {
+    "ipv4": [
+      "1.1.1.1"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "core/src/test/kotlin/com/wangzan101/mika/core/cap/web/DownloadAddressPolicyTest.kt": {
+    "ipv4": [
+      "1.1.1.1",
+      "11.0.0.1",
+      "172.32.0.1",
+      "8.8.8.8",
+      "93.184.216.34"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "core/src/test/kotlin/com/wangzan101/mika/core/cap/web/DownloadShortIpv4Test.kt": {
+    "ipv4": [
+      "172.32.0.1",
+      "8.8.8.8"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "core/src/test/kotlin/com/wangzan101/mika/core/device/adb/AdbHostsTest.kt": {
+    "ipv4": [
+      "8.8.8.8"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "core/src/test/kotlin/com/wangzan101/mika/core/mcp/McpAccessTest.kt": {
+    "ipv4": [
+      "1.1.1.1",
+      "100.128.0.1",
+      "172.32.0.1",
+      "8.8.8.8"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "core/src/test/kotlin/com/wangzan101/mika/core/net/LocalHostsTest.kt": {
+    "ipv4": [
+      "100.128.0.0",
+      "100.63.255.255",
+      "11.0.0.1",
+      "169.255.0.1",
+      "172.15.0.1",
+      "172.32.0.1",
+      "192.169.1.1",
+      "8.8.8.8"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "core/src/test/kotlin/com/wangzan101/mika/core/net/NetProxyTest.kt": {
+    "ipv4": [
+      "100.128.0.1",
+      "172.32.0.1",
+      "192.169.0.1",
+      "8.8.8.8"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "core/src/test/kotlin/com/wangzan101/mika/core/net/NetProxyVpnHardeningTest.kt": {
+    "ipv4": [
+      "1.2.3.4"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "core/src/test/kotlin/com/wangzan101/mika/core/net/UrlHostTest.kt": {
+    "ipv4": [
+      "1.2.3.4"
+    ],
+    "reason": "pre-existing public-address test fixture"
+  },
+  "docs/design/prototypes/ai-phone-demo.html": {
+    "ipv4": [
+      "1.2.6.1"
+    ],
+    "reason": "provider model identifier (not an address)"
+  }
+}

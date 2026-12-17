@@ -22,7 +22,7 @@
      - 实时注入纠偏指导、安全暂停、从检查点续跑、停止、有限重启、回答提问及全局暂停/恢复。
    - `McpRuntime.kt` / `RemoteControlSection.kt` / `McpScreen.kt` / `SettingsScreen.kt`：
      - 在设置首页提供「远程 AI 控制」入口；
-     - 默认预填网关地址 `https://api.endpoint.mika.invalid:8091`，已配对设备仅需单开关切换，一键复制无密钥的 Dot 连接说明，随时一键撤销外部授权并重置令牌。
+     - 新配对可手填网关，私有构建可通过 `mika.mcp.relayOrigin` 或 `MIKA_MCP_RELAY_ORIGIN` 预填，已配对设备仅需单开关切换，一键复制无密钥的 Dot 连接说明，随时一键撤销外部授权并重置令牌。
 
 3. **VPS HTTPS 网关与控制台（`companions/relay/`）**
    - `gateway.go` / `supervise.go` / `web/supervise.html` / `web/supervise.js` / `web/console.css`：
@@ -42,10 +42,11 @@
 
 ## 3. VPS 部署现状与回滚方式
 
-- **部署地址**：`192.0.2.1`（CentOS Stream 9 `x86_64`，Caddy `v2.11.9`）
+- **部署地址**：由运营者在私有环境中配置，不写入公开仓库。
 - **HTTPS 入口**（复用既有端口 `8091` 与 Let's Encrypt 证书，未新增公网端口）：
-  - 连通性探测：`https://api.endpoint.mika.invalid:8091/supervise/connectivity`
-  - 远程控制台：`https://api.endpoint.mika.invalid:8091/supervise`
+  - 连通性探测：`${MIKA_MCP_RELAY_ORIGIN}/supervise/connectivity`
+  - 远程控制台：`${MIKA_MCP_RELAY_ORIGIN}/supervise`
+- **Watchdog 配置**：已有 JSON 的 `relay_base`、`relay_host` 和可选 `cloud_origin` 优先；否则通过服务的私有环境配置 `MIKA_RELAY_BASE`、`MIKA_RELAY_HOST`、`MIKA_WATCHDOG_CLOUD_ORIGIN`。仅本机 Relay 默认回环；云配置无有效 HTTPS origin 时不会提交任务。
 - **服务与备份**：
   - 二进制：`/opt/mika-relay/mika-relay`（系统服务 `mika-relay.service`，仅监听 `127.0.0.1:18787`）
   - 备份：`/etc/caddy/Caddyfile.bak-20261208-supervise`、`/opt/mika-relay/mika-relay.bak-p0`

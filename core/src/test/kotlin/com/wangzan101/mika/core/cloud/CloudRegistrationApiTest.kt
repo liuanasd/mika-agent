@@ -69,7 +69,7 @@ class CloudRegistrationApiTest {
             }.build())
         client.registerDevice(key, client.deviceChallenge(key), byteArrayOf(9))
         assertEquals(0, credentialReads)
-        val direct = "https://direct.mika.invalid/api/v1/auth"
+        val direct = CloudApi.registrationOrigin.newBuilder().addPathSegments("api/v1/auth").build().toString()
         assertEquals(listOf("$direct/challenge", "$direct/register"), sent.map { it.url.toString() })
         for (request in sent) {
             assertEquals("POST", request.method)

@@ -70,5 +70,27 @@ class TestDevOtaWorkflowSplit(unittest.TestCase):
         self.assertTrue(steps.index(stamp) < steps.index(assemble) < steps.index(verify))
 
 
+    def test_public_build_does_not_inject_private_endpoints_or_touch_production(self):
+        jobs = self.doc["jobs"]
+        steps = jobs["verify_relay_first"]["steps"]
+        preflight = next(s for s in steps if s.get("name", "").startswith("Require explicit Dev"))
+        first_ssh = next(s for s in steps if s.get("name", "").startswith("Configure pinned deployment"))
+        live = next(s for s in steps if s.get("name", "").startswith("Verify the deployed compatible"))
+        for step in (preflight, first_ssh, live):
+            self.assertIn("inputs.publish", step["if"])
+        self.assertLess(steps.index(preflight), steps.index(first_ssh))
+        self.assertIn('"$REPO_VISIBILITY" != private', preflight["run"])
+        self.assertIn("github.event.repository.visibility == 'private'", jobs["publish_dev_ota"]["if"])
+        for step in (s for s in jobs["build_dev_apk"]["steps"] if s.get("id") in ("compile", "build")):
+            for key in ("MIKA_CLOUD_API_ORIGIN", "MIKA_CLOUD_DIRECT_ORIGIN",
+                        "MIKA_MCP_RELAY_ORIGIN", "MIKA_VPS_UPDATE_BASE"):
+                value = step["env"][key]
+                self.assertIn("github.event.repository.visibility == 'private' && inputs.publish", value)
+                self.assertIn("secrets." + key, value)
+            self.assertIn("CACHE_FLAG=--no-build-cache", step["run"])
+        release = WF.with_name("release-apk.yml").read_text(encoding="utf-8")
+        self.assertNotIn("MIKA_VPS_UPDATE_BASE", release)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,8 +2,8 @@
 
 ## 边界
 
-- 现有固定 OTA 入口保留：`https://mika.endpoint.mika.invalid:8091/api/v1/app/latest`。
-- 第二个公网入口走现有 Relay origin：`https://direct.mika.invalid/mika-relay/ota/latest.json`。8091 上的同名路径不在已有 Caddy 路由中，返回 404 不属于第二入口。无需改变 Caddy 配置、443 或 Funnel。
+- 现有固定 OTA 入口保留：`${MIKA_CLOUD_API_ORIGIN}/api/v1/app/latest`。
+- 第二个公网入口走现有 Relay origin：`${MIKA_CLOUD_DIRECT_ORIGIN}/mika-relay/ota/latest.json`。8091 上的同名路径不在已有 Caddy 路由中，返回 404 不属于第二入口。无需改变 Caddy 配置、443 或 Funnel。
 - 两个入口的 `versionCode`、`sha256`、`size`、`apk_download_url` 必须逐字段一致。兼容既有 APK 下载地址。历史 v81/v82 文件不参与此布局。
 - 唯一可变的发布指针为 `/mika-relay/ota/current`。每代的 APK 与清单落在 `releases/<versionCode>-<sha256>/`；相同目录不可被写成不同内容。Relay 读一次指针，再用捕获的同一代目录读取清单和 APK，不在同个请求中混读。
 - 固定公网目录中的现行清单与固定 APK 名均为指向 `current` 下相应文件的链接。只有文件内容、大小、摘要、设备同签检查与前置权限均满足，才执行同文件系统的符号链接原子替换。下载与清单之间恰遇切换时，客户端必须重新读清单并验证下载摘要，不能继续使用旧下载与新摘要的组合。
@@ -19,9 +19,23 @@
 
 ## 构建与推广
 
-`.github/workflows/dev-ota.yml` 只允许目标分支，要求已经上线的 Relay SHA-256。签名构建前、推广前分别通过已固定主机身份的非 root SSH 账户执行只读 `tools/ci/verify_live_relay.py`。检查 active、同一启动代次与 PID、内存上限和峰值均 ≤64 MiB，并从 `/proc/<MainPID>/exe` 核对在跑文件和磁盘同一 inode、独立实物 SHA-256、Go 内嵌 Mika Relay 包路径、Linux amd64、完整 Git revision 与当前 GITHUB_SHA 严格相等、工作树未修改。只接受 Linux amd64 Go 1.18+ 内联 buildinfo 格式；不外传可执行文件。无权限、无相应系统字段、代次改变、SSH 零退出但无匹配回执均失败，不自动提权、重启或修改任何权限。固定 VC88 签名指纹必须同时匹配仓库保护值、既有秘密配置和实际 APK；没有可信签名不创建临时签名。
+- 公开源码和 GitHub 公共 APK 不嵌入原有运营地址；公开仓库的 Dev OTA 推广会在 SSH 前明确停止，不会切换旧安装机使用的生产指针。
+- 自用覆盖包保留原签名、包名和运营地址：用 gitignored 的 `local.properties`、Gradle 属性或环境变量注入。三个新端点取第一个非空值，优先级是 Gradle 属性 → 本地文件 → 环境变量。现有 `mika.vps.update.base` 行为不变。新端点是纯 HTTPS origin（带端口时保留端口，不带 API 路径）。编译后的自用 APK 可被反编译，不要上传到公开发行页或公共 CI。
 
-必须先完成机主要求的全量修复和复核，再显式传入递增版本号。只编译可用 `publish=false`；同时设置 `publish=true` 和 `release_status=DEV_OTA_READY` 才能推广，默认 `HOLD`，该选择不代表机主已签收或授权变更。推广时还验证现有两个公网入口的基线、已部署 Relay 再核、同签名 APK 重读、版本单调递增、服务器上的暂存 SHA，以及上一代回滚包的完整 SHA。推广后先从两个公网入口复核四个字段，然后从固定 HTTPS URL 流式下载并核对完整字节数与 SHA-256，不跟随重定向。失败只允许将仍然指向本次候选的指针回切至上一代；不覆盖其他并发推进，不删除历史 APK。
+| 配置用途 | Gradle / local.properties | 环境变量；同名私有 Dev OTA Secrets |
+| --- | --- | --- |
+| Cloud API 和旧 OTA 主入口 | `mika.cloud.apiOrigin` | `MIKA_CLOUD_API_ORIGIN` |
+| 注册、公告资源和 OTA 镜像 | `mika.cloud.directOrigin` | `MIKA_CLOUD_DIRECT_ORIGIN` |
+| MCP 远控网关预填值 | `mika.mcp.relayOrigin` | `MIKA_MCP_RELAY_ORIGIN` |
+| 现有可选更新页 | `mika.vps.update.base` | `MIKA_VPS_UPDATE_BASE` |
+
+公网源码扫描由 `Sensitive address scan` 在 push / pull request 上检查。公开仓的分支规则需将该检查设为必过；可先运行 `python3 -B tools/ci/scan_public_addresses.py` 本地检查，输出仅有路径、行号和原因。
+
+默认端点使用保留的 `.invalid`，未配置的公共构建不连接私人服务。已存的 Relay 配对地址继续优先，数据和密钥均不迁移；更新前请先用私有配置同签构建验证原端点。将私有仓库转公开前，应先处理旧 CI 构件、日志、Git 历史与已经发出的 APK；此改动不重写历史。
+
+`.github/workflows/dev-ota.yml` 只允许目标分支，要求已经上线的 Relay SHA-256。申请推广时，在签名构建前、推广前分别通过已固定主机身份的非 root SSH 账户执行只读 `tools/ci/verify_live_relay.py`。检查 active、同一启动代次与 PID、内存上限和峰值均 ≤64 MiB，并从 `/proc/<MainPID>/exe` 核对在跑文件和磁盘同一 inode、独立实物 SHA-256、Go 内嵌 Mika Relay 包路径、Linux amd64、完整 Git revision 与当前 GITHUB_SHA 严格相等、工作树未修改。只接受 Linux amd64 Go 1.18+ 内联 buildinfo 格式；不外传可执行文件。无权限、无相应系统字段、代次改变、SSH 零退出但无匹配回执均失败，不自动提权、重启或修改任何权限。固定 VC88 签名指纹必须同时匹配仓库保护值、既有秘密配置和实际 APK；没有可信签名不创建临时签名。
+
+必须先完成机主要求的全量修复和复核，再显式传入递增版本号。只编译可用 `publish=false`，不读取部署地址、不要求 Relay 已上线；同时设置 `publish=true` 和 `release_status=DEV_OTA_READY` 才能推广，默认 `HOLD`，该选择不代表机主已签收或授权变更。推广时还验证现有两个公网入口的基线、已部署 Relay 再核、同签名 APK 重读、版本单调递增、服务器上的暂存 SHA，以及上一代回滚包的完整 SHA。推广后先从两个公网入口复核四个字段，然后从固定 HTTPS URL 流式下载并核对完整字节数与 SHA-256，不跟随重定向。失败只允许将仍然指向本次候选的指针回切至上一代；不覆盖其他并发推进，不删除历史 APK。
 
 资源 Layer-A 的 Ed25519 签名与 Android Dev APK 证书是两条独立信任链。Layer-A 未具备真实批准的信任根时保持关闭，不影响同签 Dev APK OTA。
 

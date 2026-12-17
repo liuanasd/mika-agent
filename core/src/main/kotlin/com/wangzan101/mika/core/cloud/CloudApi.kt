@@ -693,7 +693,7 @@ class CloudApi private constructor(
         val registration = path == "auth/challenge" || path == "auth/register"
         if (registration) require(!auth && payload != null && expectedDeviceToken == null && taskId == null)
         val origin = if (registration && network.origin == DEFAULT_BASE.toHttpUrl()) {
-            REGISTRATION_ORIGIN
+            registrationOrigin
         } else network.origin
         val url = origin.newBuilder().addPathSegments("api/v1/$path")
         if (taskId != null) url.addQueryParameter("task_id", taskId)
@@ -862,8 +862,8 @@ class CloudApi private constructor(
         const val MAX_INTENT = 1024
         fun validIntent(input: String): Boolean = input.isNotBlank() && input.codePointCount(0, input.length) <= MAX_INTENT &&
             !input.contains('\u0000')
-        const val DEFAULT_BASE = "https://mika.endpoint.mika.invalid:8091"
-        private val REGISTRATION_ORIGIN = "https://direct.mika.invalid".toHttpUrl()
+        const val DEFAULT_BASE = CloudEndpointDefaults.API
+        internal val registrationOrigin = CloudEndpointDefaults.DIRECT.toHttpUrl()
         private val JSON = "application/json; charset=utf-8".toMediaType()
         private val SCREEN_QUESTION_FIELDS = setOf("screen_question", "frame_id", "app_package",
             "app_version", "controls", "perception_level", "image_base64")

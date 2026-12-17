@@ -1,6 +1,7 @@
 .superpowers/
 build/
 .gradle/
+.gradle-tmp/
 local.properties
 *.apk
 *.jks

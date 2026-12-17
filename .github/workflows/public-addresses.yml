@@ -1,0 +1,23 @@
+name: Public source address scan
+
+on:
+  pull_request:
+  push:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  sensitive-address-scan:
+    name: Sensitive address scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Verify scanner and public repository tree
+        run: |
+          python3 -B -m unittest discover -s tools/ci -p 'test_public_addresses.py' -v
+          python3 -B tools/ci/scan_public_addresses.py

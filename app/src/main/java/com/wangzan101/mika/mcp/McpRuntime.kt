@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import com.wangzan101.mika.BuildConfig
+import com.wangzan101.mika.core.cloud.CloudEndpointDefaults
 import com.wangzan101.mika.core.remote.RemoteAccess
 import com.wangzan101.mika.core.remote.RemoteActivity
 import com.wangzan101.mika.core.remote.RemoteHost
@@ -270,7 +271,7 @@ class McpRuntime(
 
     companion object {
         private const val TAG = "MikaMcp"
-        const val DEFAULT_RELAY_URL = "https://api.endpoint.mika.invalid:8091"
+        const val DEFAULT_RELAY_URL = CloudEndpointDefaults.MCP_RELAY
 
         /** 主用户的外部存储在 shell 里也叫 /sdcard;给人看的命令用短写法(和「用电脑启动」的脚本一样)。 */
         private fun shortPath(path: String) = HelperHandoff.usbCommand(path).removePrefix("adb shell sh ")

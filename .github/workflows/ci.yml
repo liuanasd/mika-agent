@@ -14,6 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  public-addresses:
+    uses: ./.github/workflows/public-addresses.yml
+
   core:
     name: core (JVM)
     runs-on: ubuntu-latest

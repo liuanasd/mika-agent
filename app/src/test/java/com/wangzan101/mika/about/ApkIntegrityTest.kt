@@ -29,10 +29,10 @@ class ApkIntegrityTest {
             "$url?redirect=true",
             "$base/api/v1/app/apk/../mika.apk",
             "$base/api/v1/app/apk/mika%2fupdate.apk",
-            "https://direct.mika.invalid/api/v1/app/apk/mika.apk",
+            "https://other-ota.example.test/api/v1/app/apk/mika.apk",
             url.replaceFirst("https:", "http:"),
-            "https://direct.mika.invalid.example.com/api/v1/app/apk/mika.apk",
-            "http://direct.mika.invalid/api/v1/app/apk/mika.apk",
+            "https://untrusted.direct.example.test/api/v1/app/apk/mika.apk",
+            "http://other-ota.example.test/api/v1/app/apk/mika.apk",
             "$base/updates/mika.apk",
         )) rejects { ApkIntegrity.requireBetaUrl(candidate) }
         rejects { ApkIntegrity.requireOfficialUrl(url) }

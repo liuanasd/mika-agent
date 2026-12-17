@@ -1,4 +1,6 @@
 import com.google.protobuf.gradle.*
+import java.net.URI
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.protobuf)
@@ -11,6 +13,63 @@ plugins {
 kotlin {
     jvmToolchain(17)
 }
+
+// These origins are fixed at build time; do not derive an origin from a response or task.
+val endpointLocalProperties = Properties().apply {
+    val localFile = rootProject.file("local.properties")
+    if (localFile.isFile) localFile.inputStream().use(::load)
+}
+fun privateHttpsOrigin(property: String, variable: String, fallback: String): String {
+    val value = sequenceOf(
+        providers.gradleProperty(property).orNull,
+        endpointLocalProperties.getProperty(property),
+        providers.environmentVariable(variable).orNull,
+    ).mapNotNull { it?.trim()?.takeIf(String::isNotEmpty) }.firstOrNull() ?: return fallback
+    // Restrict to HTTPS, DNS/IP host and optional explicit port; never interpolate raw input.
+    val origin = value.trimEnd('/')
+    val uri = runCatching { URI(origin) }.getOrNull()
+    require(uri != null && uri.scheme == "https" && uri.host != null &&
+        Regex("^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$").matches(origin) &&
+        (uri.port == -1 || uri.port in 1..65535)) {
+        "$property must be an HTTPS origin without credentials, path, query or fragment"
+    }
+    return origin
+}
+val endpointSource = layout.buildDirectory.file("generated/mika-endpoints/com/wangzan101/mika/core/cloud/CloudEndpointDefaults.kt")
+val cloudApiOrigin = privateHttpsOrigin("mika.cloud.apiOrigin", "MIKA_CLOUD_API_ORIGIN", "https://cloud.mika.invalid")
+val cloudDirectOrigin = privateHttpsOrigin("mika.cloud.directOrigin", "MIKA_CLOUD_DIRECT_ORIGIN", "https://direct.mika.invalid")
+val remoteRelayOrigin = privateHttpsOrigin("mika.mcp.relayOrigin", "MIKA_MCP_RELAY_ORIGIN", "https://relay.mika.invalid")
+@org.gradle.work.DisableCachingByDefault(because = "Generated source can contain private deployment origins")
+abstract class GenerateCloudEndpointDefaults : DefaultTask() {
+    @get:Input abstract val apiOrigin: Property<String>
+    @get:Input abstract val directOrigin: Property<String>
+    @get:Input abstract val relayOrigin: Property<String>
+    @get:OutputFile abstract val endpointFile: RegularFileProperty
+
+    @TaskAction
+    fun generate() {
+        val file = endpointFile.get().asFile
+        file.parentFile.mkdirs()
+        file.writeText("""
+            package com.wangzan101.mika.core.cloud
+
+            object CloudEndpointDefaults {
+                const val API = "${apiOrigin.get()}"
+                const val DIRECT = "${directOrigin.get()}"
+                const val MCP_RELAY = "${relayOrigin.get()}"
+            }
+        """.trimIndent() + "\n")
+    }
+}
+
+val generateCloudEndpointDefaults by tasks.registering(GenerateCloudEndpointDefaults::class) {
+    apiOrigin.set(cloudApiOrigin)
+    directOrigin.set(cloudDirectOrigin)
+    relayOrigin.set(remoteRelayOrigin)
+    endpointFile.set(endpointSource)
+}
+kotlin.sourceSets.named("main") { kotlin.srcDir(layout.buildDirectory.dir("generated/mika-endpoints")) }
+tasks.named("compileKotlin") { dependsOn(generateCloudEndpointDefaults) }
 
 val traceSchemas by configurations.creating { isTransitive = false }
 val extractTraceSchemas by tasks.registering(Sync::class) {

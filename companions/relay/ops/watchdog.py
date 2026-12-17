@@ -34,7 +34,7 @@ TZ = ZoneInfo("Asia/Shanghai")
 
 DEFAULT_CONFIG_PATH = os.environ.get("MIKA_WATCHDOG_CONFIG", "/etc/mika-watchdog/config.json")
 DEFAULT_BASE = os.environ.get("MIKA_RELAY_BASE", "http://127.0.0.1:18787")
-DEFAULT_HOST = os.environ.get("MIKA_RELAY_HOST", "api.endpoint.mika.invalid:8091")
+DEFAULT_HOST = os.environ.get("MIKA_RELAY_HOST", "")
 DEFAULT_TOKEN_FILE = os.environ.get("MIKA_WATCHDOG_TOKEN_FILE", "/etc/mika-watchdog/token")
 DEFAULT_LOG_FILE = os.environ.get("MIKA_WATCHDOG_LOG", "/var/log/mika-watchdog.log")
 DEFAULT_STATE_FILE = os.environ.get("MIKA_WATCHDOG_STATE", "/var/lib/mika-watchdog/state.json")
@@ -110,6 +110,7 @@ SENSITIVE_TEXT_REGEX = re.compile(
 DEFAULT_CONFIG = {
     "relay_base": DEFAULT_BASE,
     "relay_host": DEFAULT_HOST,
+    "cloud_origin": os.environ.get("MIKA_WATCHDOG_CLOUD_ORIGIN", ""),
     "token_file": DEFAULT_TOKEN_FILE,
     "log_file": DEFAULT_LOG_FILE,
     "alert_file": DEFAULT_ALERT_FILE,
@@ -345,7 +346,7 @@ class RelayClient:
 
     def __init__(self, base, host, token_file, auth_mode="auto", logger=None):
         self.base = base.rstrip("/")
-        self.host = host
+        self.host = host or urllib.parse.urlsplit(self.base).netloc
         self.token_file = token_file
         self.requested_auth_mode = (auth_mode or "auto").lower()
         self.active_auth_mode = "cookie" if self.requested_auth_mode == "cookie" else "bearer"
@@ -1014,6 +1015,19 @@ def run_self_verification(cfg, logger):
     return 0 if all_ok else 1
 
 
+def cloud_origin(value):
+    if not isinstance(value, str):
+        return None
+    value = value.strip().rstrip("/")
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?", value):
+        return None
+    try:
+        port = urllib.parse.urlsplit(value).port
+    except ValueError:
+        return None
+    return value if port is None or port > 0 else None
+
+
 class NoCloudRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -1021,7 +1035,10 @@ class NoCloudRedirect(urllib.request.HTTPRedirectHandler):
 
 def run_cloud_profile(cfg, logger):
     """Dispatch at most one named cloud task and observe receipts. Human control stays on the phone."""
-    endpoint = "https://direct.mika.invalid"
+    endpoint = cloud_origin(cfg.get("cloud_origin", ""))
+    if endpoint is None:
+        logger.emit("cloud_origin_missing_or_invalid")
+        return 1
     workflow = cfg.get("cloud_workflow_id", "")
     device = cfg.get("cloud_device_id", "")
     if cfg.get("mode") != "single_shot" or not all(

@@ -37,7 +37,9 @@ class BannerPageTest {
     @Test fun transportAcceptsOnlyOneBoundedUnencodedSnapshotAtTheApprovedOrigin() {
         val request = BannerTransport.request
         assertEquals("GET", request.method)
-        assertEquals("https://direct.mika.invalid/api/v1/resources/status-banner/v2", request.url.toString())
+        assertEquals("/api/v1/resources/status-banner/v2", request.url.encodedPath)
+        assertEquals(com.wangzan101.mika.core.cloud.CloudEndpointDefaults.DIRECT,
+            request.url.newBuilder().encodedPath("/").build().toString().trimEnd('/'))
         assertEquals(setOf("Accept", "Accept-Encoding"), request.headers.names())
         assertEquals("identity", request.header("Accept-Encoding"))
         assertArrayEquals(fixture, response().build().use(BannerTransport::read))
