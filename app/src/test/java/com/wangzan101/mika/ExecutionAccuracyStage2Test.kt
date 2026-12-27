@@ -3,7 +3,10 @@ package com.wangzan101.mika
 import com.wangzan101.mika.cloud.AntiBanController
 import com.wangzan101.mika.cloud.FrameGeometry
 import com.wangzan101.mika.cloud.PlanFrame
+import com.wangzan101.mika.cloud.PlanPrivacy
+import com.wangzan101.mika.cloud.SharedInputCoordinator
 import com.wangzan101.mika.cloud.VisualGate
+import com.wangzan101.mika.core.cloud.CloudApi
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -104,5 +107,29 @@ class ExecutionAccuracyStage2Test {
         assertFalse("pure shell frame must not advertise unimplemented multi_touch", "multi_touch" in shellFrame.caps)
         assertTrue("tap" in shellFrame.caps)
         assertTrue("swipe" in shellFrame.caps)
+    }
+
+    @Test
+    fun stage2UserGoalsAreAcceptedWithoutSensitiveWordRejection() {
+        assertFalse(PlanPrivacy.protected("打开支付页面"))
+        assertFalse(PlanPrivacy.protected("查看验证码短信列表"))
+        assertTrue(PlanPrivacy.validGoal("打开支付页面"))
+        assertTrue(PlanPrivacy.validGoal("查看验证码短信列表"))
+        assertTrue(PlanPrivacy.validGoal("打开系统设置，不要进入密码页"))
+        assertTrue(CloudApi.validIntent("open com.android.settings"))
+        assertFalse(PlanPrivacy.validGoal(""))
+        assertTrue(PlanPrivacy.validTranscript("先打开设置然后查看电池"))
+        assertTrue(PlanPrivacy.validTranscript("打开设置后查看钱包与支付入口，不要付款"))
+    }
+
+    @Test
+    fun stage2MainAndIslandShareTheSameDraft() {
+        val coordinator = SharedInputCoordinator()
+        coordinator.updateDraft("open com.android.settings")
+        assertEquals("open com.android.settings", coordinator.draft.value)
+        coordinator.updateDraft("打开系统设置")
+        assertEquals("打开系统设置", coordinator.draft.value)
+        coordinator.clearDraft()
+        assertEquals("", coordinator.draft.value)
     }
 }

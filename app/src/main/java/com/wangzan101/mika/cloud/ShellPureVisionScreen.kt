@@ -83,6 +83,26 @@ internal class ShellPureVisionScreen(
 ) : PlanScreenDriver {
 
     private val genSeq = AtomicLong(1L)
+    private val reading = java.util.concurrent.atomic.AtomicBoolean()
+
+    // Reuse the fresh post-action buffer. A timeout does not release the bitmap
+    // until both native recognizers finish, even when the coroutine was cancelled.
+    private suspend fun evidenceText(jpeg: ByteArray): List<String> {
+        if (!reading.compareAndSet(false, true)) return emptyList()
+        val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
+            ?: return emptyList<String>().also { reading.set(false) }
+        return try {
+            kotlinx.coroutines.withTimeoutOrNull(2500L) {
+                com.wangzan101.mika.cap.phone.a11y.PhoneOcr.read(bitmap, onReleased = { reading.set(false) })
+                    .asSequence().map { it.text.trim().take(120) }.filter { it.isNotEmpty() }
+                    .distinct().take(48).toList()
+            }.orEmpty()
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
 
     private fun activeDisplayId(): Int =
         secondary?.takeIf { it.running }?.displayId ?: Display.DEFAULT_DISPLAY
@@ -116,14 +136,24 @@ internal class ShellPureVisionScreen(
         val task = runCatching { shell.topTaskId(displayId) }.getOrDefault(-1)
         val pkg = if (task > 0) {
             runCatching { shell.packageOfTask(task) }.getOrNull().orEmpty()
-        } else if (displayId > Display.DEFAULT_DISPLAY) {
-            secondary?.currentPackage().orEmpty()
         } else ""
-        return task to pkg.ifBlank { if (displayId > Display.DEFAULT_DISPLAY) secondary?.currentPackage().orEmpty() else app.packageName }
+        // A display lease can outlive its last activity. Do not attribute a blank
+        // display or its cached pixels to the app that used to own the task.
+        return task to pkg.ifBlank { app.packageName }
     }
 
+    private var lastForeground: PlanApp? = null
+    private val foregroundLinks = mutableMapOf<String, PlanApp>()
+
     private fun resolveAppMeta(pkg: String): Pair<String, PlanApp?> {
-        val known = targets.firstOrNull { it.pkg == pkg }
+        // A system panel may belong to a signed sibling without a launcher.
+        // Report its identity only for this foreground frame, never add it to targets.
+        val known = targets.firstOrNull { it.pkg == pkg } ?: if (pkg != app.packageName) {
+            runCatching {
+                PlanApplications.linked(app, pkg, goal, foregroundLinks[pkg], lastForeground, null)
+            }.getOrNull()?.also { foregroundLinks[pkg] = it } ?: PlanApplications.bindDynamic(app, pkg)
+        } else null
+        lastForeground = known
         if (known != null) return known.version to known
         val ver = runCatching {
             val info = app.packageManager.getPackageInfo(pkg, 0)
@@ -149,8 +179,13 @@ internal class ShellPureVisionScreen(
             val (task, pkg) = foregroundPackage(shell, targetDisplay)
             val bounds = displayBounds(targetDisplay)
             val (version, fgApp) = resolveAppMeta(pkg)
-            val onDashboard = targetDisplay == Display.DEFAULT_DISPLAY &&
-                (pkg == app.packageName || pkg == "com.wangzan101.mika" || pkg == "com.wangzan101.mika.dev")
+            val emptyDisplay = targetDisplay > Display.DEFAULT_DISPLAY && task <= 0
+            if (emptyDisplay && SystemClock.elapsedRealtime() < deadline) {
+                delay(180L)
+                continue
+            }
+            val onDashboard = pkg == app.packageName || (targetDisplay == Display.DEFAULT_DISPLAY &&
+                (pkg == "com.wangzan101.mika" || pkg == "com.wangzan101.mika.dev"))
             val s1Blocked = !SafetyPreferences.current().allowS1 && isSensitivePackage(pkg)
             val gate = when {
                 onDashboard -> VisualGate.DASHBOARD
@@ -241,7 +276,8 @@ internal class ShellPureVisionScreen(
             "MikaPerception",
             "capture_result engine=shell_pure_vision status=OK detail=$sourceDetail display=${frame.boundDisplay} hasImg=true imgBytes=${jpeg.size} fresh=${vdRes?.fresh ?: true} seq=${vdRes?.frameSeq ?: frame.generation} pkg=${frame.pkg}",
         )
-        val visualDigest = computeContentDHash64(jpeg).ifBlank { planHash(jpeg) }
+        val colors = IntArray(64)
+        val visualDigest = computeContentDHash64(jpeg, colors).ifBlank { planHash(jpeg) }
         val updatedRegion = if (vdRes != null && vdRes.width > 0 && vdRes.height > 0) {
             Rect(0, 0, vdRes.width, vdRes.height)
         } else frame.region
@@ -256,20 +292,26 @@ internal class ShellPureVisionScreen(
                 fresh = vdRes.fresh,
             )
         } else frame.geometry
+        val controls = if (vdRes != null && updatedRegion != null && frame.items.isEmpty() &&
+            secondary?.currentPackage() == frame.pkg) {
+            V33PlanProjection.attachIslandOcr(emptyList(),
+                ocrSecondaryCanvas(jpeg, updatedRegion.width(), updatedRegion.height()))
+        } else frame.items
         val stampedFrame = PlanFrame(
             pkg = frame.pkg,
             version = frame.version,
             stamp = frame.stamp,
             window = frame.window,
             generation = frame.generation,
-            items = frame.items,
+            items = controls,
             id = frame.id,
             foreground = frame.foreground,
-            nodeCount = frame.nodeCount,
+            nodeCount = maxOf(frame.nodeCount, controls.size),
             visualGate = frame.visualGate,
             region = updatedRegion,
             nativeSource = frame.nativeSource,
             localTitleDigest = visualDigest,
+            visualColors = colors.takeIf { visualDigest.startsWith("dhash:") },
             loadingIndicator = frame.loadingIndicator,
             boundDisplay = frame.boundDisplay,
             nativeTaps = frame.nativeTaps,
@@ -325,7 +367,8 @@ internal class ShellPureVisionScreen(
         } else {
             captureShellJpeg(shell, maxBytes = VisualJpeg.MAX_BYTES)
         } ?: return@withContext fresh
-        val digest = computeContentDHash64(jpeg).ifBlank { planHash(jpeg) }
+        val colors = IntArray(64)
+        val digest = computeContentDHash64(jpeg, colors).ifBlank { planHash(jpeg) }
         val updatedGeo = if (vdRes != null && vdRes.width > 0 && vdRes.height > 0) {
             FrameGeometry.fullDisplay(
                 displayId = fresh.boundDisplay,
@@ -351,10 +394,13 @@ internal class ShellPureVisionScreen(
             region = if (vdRes != null && vdRes.width > 0 && vdRes.height > 0) Rect(0, 0, vdRes.width, vdRes.height) else fresh.region,
             nativeSource = fresh.nativeSource,
             localTitleDigest = digest,
+            visualColors = colors.takeIf { digest.startsWith("dhash:") },
             loadingIndicator = fresh.loadingIndicator,
             boundDisplay = fresh.boundDisplay,
             nativeTaps = fresh.nativeTaps,
             geometry = updatedGeo,
+            evidenceText = if (fresh.needsResultText() && updatedGeo?.fresh == true &&
+                current() && (if (onSecondary) secondary?.currentPackage() else foregroundPackage(shell, fresh.boundDisplay).second) == fresh.pkg) evidenceText(jpeg) else emptyList(),
             supportsMultiTouch = false,
         )
     }
@@ -378,6 +424,12 @@ internal class ShellPureVisionScreen(
             // Hard display-isolation check (C07-1): secondary actions never leak onto Display 0.
             if (!SecondaryGuard.verifyActionDisplay(secondary!!.displayId, targetDisplay)) {
                 throw PlanHalt("DISPLAY_ISOLATION_VIOLATION", "副屏动作目标屏幕不一致，已拦截，未注入主屏。", "HELD")
+            }
+            if (proposal.type !in setOf("open_app", "wait", "observe")) {
+                val (liveTask, livePkg) = foregroundPackage(shell, targetDisplay)
+                if (!matchesLiveTask(frame.window, frame.pkg, liveTask, livePkg)) {
+                    throw PlanHalt("WINDOW_TRANSITION", "副屏任务已退出或切换，重新观察。")
+                }
             }
             secondary.action()
         }
@@ -437,7 +489,7 @@ internal class ShellPureVisionScreen(
                 true
             }
             "tap" -> {
-                val (rawX, rawY) = resolvePoint(proposal, bounds)
+                val (rawX, rawY) = resolvePoint(proposal, bounds, frame)
                 val (x, y) = AntiBanController.gaussianPointAround(rawX, rawY, bounds, null, antiBanOn)
                 val press = AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor)
                 reserve()
@@ -451,7 +503,7 @@ internal class ShellPureVisionScreen(
                 ok
             }
             "double_tap" -> {
-                val (rawX, rawY) = resolvePoint(proposal, bounds)
+                val (rawX, rawY) = resolvePoint(proposal, bounds, frame)
                 val (x1, y1) = AntiBanController.gaussianPointAround(rawX, rawY, bounds, null, antiBanOn)
                 val (x2, y2) = AntiBanController.gaussianPointAround(rawX, rawY, bounds, null, antiBanOn)
                 val press = AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor)
@@ -466,7 +518,7 @@ internal class ShellPureVisionScreen(
                 ok1 && ok2
             }
             "long_press" -> {
-                val (rawX, rawY) = resolvePoint(proposal, bounds)
+                val (rawX, rawY) = resolvePoint(proposal, bounds, frame)
                 val (x, y) = AntiBanController.gaussianPointAround(rawX, rawY, bounds, null, antiBanOn)
                 val dur = (proposal.durationMs?.toLong() ?: 650L).coerceIn(250L, 3_000L)
                 reserve()
@@ -519,12 +571,14 @@ internal class ShellPureVisionScreen(
                 ok
             }
             "input_text" -> {
+                val point = if (proposal.targetRef.isNotBlank() || proposal.x != null && proposal.y != null)
+                    resolvePoint(proposal, bounds, frame) else null
                 reserve()
                 handoff()
-                if (proposal.x != null && proposal.y != null) {
+                if (point != null) {
                     val (tx, ty) = AntiBanController.gaussianPointAround(
-                        V33PlanGesture.mapNormX(proposal.x, bounds),
-                        V33PlanGesture.mapNormY(proposal.y, bounds),
+                        point.first,
+                        point.second,
                         bounds, null, antiBanOn,
                     )
                     V33PlanGesture.injectShellSingleStroke(shell, targetDisplay, listOf(tx to ty),
@@ -579,7 +633,12 @@ internal class ShellPureVisionScreen(
         true
     }.getOrDefault(false)
 
-    private fun resolvePoint(proposal: PlanProposal, bounds: Rect): Pair<Int, Int> {
+    private fun resolvePoint(proposal: PlanProposal, bounds: Rect, frame: PlanFrame): Pair<Int, Int> {
+        if (proposal.targetRef.isNotBlank() && proposal.x == null && proposal.visionRegion == null) {
+            val center = ocrTargetCenter(frame.items, proposal.targetRef)
+                ?: throw PlanHalt("STALE_FRAME", "画面文字位置已变化，正在重新观察。")
+            return V33PlanGesture.mapNormX(center.first, bounds) to V33PlanGesture.mapNormY(center.second, bounds)
+        }
         proposal.visionRegion?.let { r ->
             val cx = ((r.xMin + r.xMax) / 2).coerceIn(0, 1000)
             val cy = ((r.yMin + r.yMax) / 2).coerceIn(0, 1000)
@@ -587,7 +646,12 @@ internal class ShellPureVisionScreen(
         }
         val nx = (proposal.x ?: 500).coerceIn(0, 1000)
         val ny = (proposal.y ?: 500).coerceIn(0, 1000)
-        return V33PlanGesture.mapNormX(nx, bounds) to V33PlanGesture.mapNormY(ny, bounds)
+        val x = V33PlanGesture.mapNormX(nx, bounds)
+        val y = V33PlanGesture.mapNormY(ny, bounds)
+        if (proposal.type == "tap" && proposal.targetRef.isBlank() && !proposal.inBurst) {
+            IconCenter.point(frame, bounds, x, y)?.let { return it }
+        }
+        return x to y
     }
 
     private fun resolveSwipeEndpoints(proposal: PlanProposal, bounds: Rect, dir: String): IntArray {
@@ -622,6 +686,9 @@ internal class ShellPureVisionScreen(
     }
 
     companion object {
+        internal fun matchesLiveTask(expectedTask: Int, expectedPkg: String, liveTask: Int, livePkg: String) =
+            liveTask > 0 && liveTask == expectedTask && livePkg.isNotBlank() && livePkg == expectedPkg
+
         internal const val L2_MAX_BYTES = 80 * 1024
         private const val MAX_LONG_EDGE = 1080
 
@@ -696,11 +763,17 @@ internal class ShellPureVisionScreen(
             return "dhash:" + bits.toString(16).padStart(16, '0')
         }
 
-        internal fun computeContentDHash64(jpeg: ByteArray): String {
+        internal fun computeContentDHash64(jpeg: ByteArray, colors: IntArray? = null): String {
             if (jpeg.isEmpty()) return ""
             val opts = BitmapFactory.Options().apply { inSampleSize = 4 }
             val bmp = runCatching { BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size, opts) }.getOrNull() ?: return ""
             return try {
+                if (colors != null && colors.size == 64) {
+                    for (r in 0..7) for (col in 0..7) {
+                        colors[8 * r + col] = bmp.getPixel((2 * col + 1) * bmp.width / 16,
+                            (2 * r + 1) * bmp.height / 16)
+                    }
+                }
                 computeDHash64FromLuma(bmp.width, bmp.height) { x, y ->
                     val p = bmp.getPixel(x, y)
                     (((p shr 16) and 0xff) * 77 + ((p shr 8) and 0xff) * 150 + (p and 0xff) * 29) shr 8
@@ -734,7 +807,7 @@ internal class ShellPureVisionScreen(
         internal suspend fun captureShellJpeg(shell: IMikaShell?, maxBytes: Int = L2_MAX_BYTES): ByteArray? {
             if (!V33PlanGesture.isShellAlive(shell)) return null
             val raw = withContext(Dispatchers.IO) {
-                runCatching { requireNotNull(shell).captureMainScreen() }.getOrNull()
+                runCatching { VisualJpeg.captureMain(requireNotNull(shell)) }.getOrNull()
             } ?: return null
             if (raw.isEmpty()) return null
             // Helper already downscales & encodes <= 80 KiB JPEG to stay well below Binder 1 MiB limit.
@@ -777,4 +850,10 @@ internal class ShellPureVisionScreen(
             }
         }
     }
+}
+
+internal fun ocrTargetCenter(items: List<PlanControl>, ref: String): Pair<Int, Int>? {
+    val box = items.singleOrNull { it.ref == ref && it.role == "OcrText" }?.bounds1000 ?: return null
+    if (box.size != 4 || box.any { it !in 0..1000 } || box[0] >= box[2] || box[1] >= box[3]) return null
+    return (box[0] + box[2]) / 2 to (box[1] + box[3]) / 2
 }

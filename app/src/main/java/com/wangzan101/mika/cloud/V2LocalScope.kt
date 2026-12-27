@@ -87,23 +87,61 @@ internal object PlanApplications {
             named.any { (_, larger) -> folded(larger) != folded(label) && folded(larger).contains(folded(label)) }
         }
         val aliased = if (strongest.isEmpty()) AppAliasCache.match(app, goal, available) else emptyList()
-        val proposals = (strongest + aliased).distinctBy { it.first }
-            .ifEmpty { V2EntryDiscovery.shortlist(pm, goal, available) }
+        val rawProposals = (strongest + aliased).distinctBy { it.first }
+        val proposals = if (rawProposals.isNotEmpty()) {
+            rawProposals
+        } else {
+            val shortlisted = V2EntryDiscovery.shortlist(pm, goal, available)
+            val coreHabits = V2HabitBridge.loadCoreHabits(app)
+            val recalled = runCatching {
+                shortlisted.take(8).flatMap { (pkg, _) ->
+                    val signer = runCatching {
+                        val info = pm.getPackageInfo(pkg, PackageManager.GET_SIGNING_CERTIFICATES)
+                        info.signingInfo?.apkContentsSigners?.singleOrNull()?.let { planHash(it.toByteArray()) }.orEmpty()
+                    }.getOrDefault("")
+                    if (signer.isBlank()) emptyList()
+                    else app.cloud.v2ExperienceStore.recall(
+                        ExperienceQuery(
+                            packageName = pkg,
+                            signingDigest = signer,
+                            appVersion = runCatching { pm.getPackageInfo(pkg, 0).longVersionCode.toString() }.getOrDefault(""),
+                            intentTag = V2ExperienceStore.intentTag(goal),
+                        ),
+                    )
+                }
+            }.getOrDefault(emptyList())
+            V2HabitBridge.rankCandidates(
+                goal = goal,
+                foregroundPkg = null,
+                candidates = shortlisted,
+                coreHabits = coreHabits,
+                recalledExperiences = recalled,
+            )
+        }
         return proposals.asSequence().filterNot { PlanPrivacy.prohibits(goal, it.first) }
             .mapNotNull { (pkg, label) -> runCatching { bind(app, pkg, label) }.getOrNull() }.take(8).toList()
     }
 
     /** Sanitized lightweight catalog of installed launchable apps for server-side 3-tier fuzzy matching. */
-    fun catalog(app: MikaApp, limit: Int = 80): List<Pair<String, String>> {
+    fun catalog(app: MikaApp, limit: Int = 80, preferred: List<Pair<String, String>> = emptyList()): List<Pair<String, String>> {
         val pm = app.packageManager
         val launch = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        return pm.queryIntentActivities(launch, 0).mapNotNull { result ->
+        val available = pm.queryIntentActivities(launch, 0).mapNotNull { result ->
             val info = result.activityInfo ?: return@mapNotNull null
             if (!info.enabled || !info.exported || !info.applicationInfo.enabled) return@mapNotNull null
             val label = result.loadLabel(pm)?.toString()?.trim() ?: return@mapNotNull null
             if (eligible(app, info.packageName, label)) info.packageName to label else null
-        }.distinctBy { it.first }.sortedBy { it.second }.take(limit.coerceIn(1, 100))
+        }.distinctBy { it.first }.sortedBy { it.second }
+        return prioritizeCatalog(preferred, available, limit)
     }
+
+    /** Keep goal-bound apps in the cloud catalog even when label sort would drop them. */
+    internal fun prioritizeCatalog(
+        preferred: List<Pair<String, String>>,
+        catalog: List<Pair<String, String>>,
+        limit: Int,
+    ): List<Pair<String, String>> =
+        (preferred + catalog).distinctBy { it.first }.take(limit.coerceIn(1, 100))
 
     /** Dynamically verify & bind any eligible installed app selected by Relay without requiring client-side static whitelist. */
     fun bindDynamic(app: MikaApp, pkg: String): PlanApp? = runCatching {
@@ -203,13 +241,25 @@ internal object PlanPrivacy {
     fun protected(value: String): Boolean {
         val x = PlanApplications.folded(value)
         val policy = SafetyPreferences.current()
-        if (GeneralExploreBoundary.isChallenge(x)) return true // CAPTCHA / challenge is always blocked
+        if (policy.allowAllSensitive) return false
+        if (GeneralExploreBoundary.isChallenge(x)) return true
         val s1 = credentialSurface.containsMatchIn(x) || privateContext.containsMatchIn(x)
         val s2 = financialSurface.containsMatchIn(x)
         if (s1 && !policy.allowS1) return true
         if (s2 && !policy.allowS2) return true
         return false
     }
+
+    /** A Settings-style menu row that merely names 密码/指纹/钱包 is not a credential page.
+     * Hold only challenges, password fields, or a sparse/focused/editable sensitive surface. */
+    fun holdsSensitiveSurface(
+        challenge: Boolean,
+        sensitive: Boolean,
+        editable: Boolean,
+        focused: Boolean,
+        password: Boolean,
+        visibleCount: Int,
+    ): Boolean = challenge || password || (sensitive && (editable || focused || visibleCount < 10))
     fun hiddenId(value: String): Boolean {
         val policy = SafetyPreferences.current()
         val s1 = credentialSurface.containsMatchIn(value) || privateContext.containsMatchIn(value)
@@ -241,7 +291,9 @@ internal object PlanPrivacy {
             !secrets.containsMatchIn(Normalizer.normalize(text, Normalizer.Form.NFKC)) &&
             SensitiveFilter.hitPortrait(text) == null
     }
-    fun validGoal(text: String) = CloudApi.validIntent(text) && safeLabel(text, CloudApi.MAX_INTENT) && !protected(text)
+    /** User goals are accepted as written. Screen-surface privacy still stops
+     * execution when the phone cannot complete a credential or challenge step. */
+    fun validGoal(text: String) = CloudApi.validIntent(text)
 
     /**
      * Validates accumulated multi-turn steering transcripts (original goal + up to 3072 cp of
@@ -249,12 +301,13 @@ internal object PlanPrivacy {
      */
     fun validTranscript(text: String): Boolean {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return false
+        if (trimmed.isEmpty() || trimmed.contains('\u0000')) return false
         val cp = trimmed.codePointCount(0, trimmed.length)
-        return cp in 1..4_096 && safeLabel(trimmed, 4_096) && !protected(trimmed)
+        return cp in 1..4_096
     }
 
     fun prohibits(goal: String, target: String, recordOnly: Boolean = false): Boolean {
+        if (SafetyPreferences.current().allowS3) return false
         val name = PlanApplications.folded(target)
         if (name.isBlank()) return false
         return denied.findAll(PlanApplications.folded(goal)).any { match ->

@@ -189,9 +189,12 @@ internal object ControlBorder {
         val manager = hostCtx.getSystemService(WindowManager::class.java) ?: return
         val isA11y = hostCtx is ScreenAccessibility
         val windowType = if (isA11y) LayoutParams.TYPE_ACCESSIBILITY_OVERLAY else LayoutParams.TYPE_APPLICATION_OVERLAY
+        // A secure fullscreen layer blacks out shell captures, even where the rim
+        // is transparent. Only the draw-only application rim may appear in them.
+        val captureFlags = if (isA11y) REQUIRED else REQUIRED and LayoutParams.FLAG_SECURE.inv()
         val root = RimView(hostCtx)
         val params = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT,
-            windowType, REQUIRED or LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            windowType, captureFlags or LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT).apply {
             title = TITLE
             gravity = Gravity.TOP or Gravity.START

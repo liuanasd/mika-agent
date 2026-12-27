@@ -55,6 +55,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** Neither a local request nor a v1 cloud receipt acknowledges the outcome of an Android action. */
 internal enum class StopReceipt { CLOUD_CANCELLED, REQUESTED, NO_MATCH }
@@ -104,12 +105,19 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private val experience = DeviceExperience(app.getSharedPreferences("device-experience-v1", Context.MODE_PRIVATE))
     val experienceSetting = experience.state
     fun setExperience(scope: String, enabled: Boolean) = experience.choose(scope, enabled)
+    internal val v2ExperiencePrefs = V2ExperiencePrefs(app.getSharedPreferences("mika-v2-experience-prefs", Context.MODE_PRIVATE))
+    val experienceControlState = v2ExperiencePrefs.state
+    internal val v2ExperienceStore = V2ExperienceStore(EncryptedV2ExperienceStorage(app), v2ExperiencePrefs)
+    fun setLearningEnabled(enabled: Boolean): Boolean = v2ExperiencePrefs.setLearningEnabled(enabled)
+    fun setReuseEnabled(enabled: Boolean): Boolean = v2ExperiencePrefs.setReuseEnabled(enabled)
     internal val devicePlanner: Boolean = true
     private val review = MutableStateFlow<KnowledgeTaskReview?>(null)
     val knowledgeReview = review.asStateFlow()
     private val checkingHistory = AtomicBoolean()
     private val askingScreen = AtomicBoolean()
     private val askingConversation = AtomicBoolean()
+    @Volatile internal var lastConverseHttpStatus: Int = 0
+    @Volatile internal var lastConverseErrorCode: String = ""
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private class ExecutionLink(
         val owner: String, val epoch: Any, val service: ScreenAccessibility, val connection: Any,
@@ -181,7 +189,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     private fun cloudApi(fingerprint: String, token: () -> String? = { null }) =
         CloudApi(fingerprint, BuildConfig.VERSION_CODE, token,
             http = V33DevPerception.withImageOutageProbe(app, NetProxy.shared.client()),
-            experienceEnabled = { experienceSetting.value?.active == true },
+            experienceEnabled = { experienceSetting.value?.active == true && v2ExperiencePrefs.reuseEnabled },
             safetyOverride = { com.wangzan101.mika.settings.SafetyPreferences.current().overrideHeaderValue() })
 
     // Public OTA remains reachable even when AndroidKeyStore is unavailable.
@@ -280,7 +288,23 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             }
             // Do not expose a previous account's wishes before this device's
             // identity is verified. Keystore IO runs outside the identity lock.
-            if (devicePlanner) CloudReceiptHistory.scopeKey(account.id)?.let(plans::restoreHistory)
+            if (devicePlanner) CloudReceiptHistory.scopeKey(account.id)?.let { ownerScope ->
+                plans.restoreHistory(ownerScope)
+                if (!plans.busy) {
+                    val recOrigin = synchronized(this@MikaCloudRuntime) {
+                        deviceToken?.let { ClaimIdentity(account.id, identityEpoch, it) }
+                    }
+                    if (recOrigin != null) {
+                        app.appScope.launch(Dispatchers.IO) {
+                            runCatching {
+                                plans.reconcileRecoverableTask(ownerScope, identityApi(recOrigin)) { tid ->
+                                    stopFence.blocks(tid) || tid in locallyStopped
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             account
         } catch (e: CancellationException) {
             throw e
@@ -440,6 +464,8 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
     internal suspend fun converseFromHome(question: String, history: List<CloudConversationTurn>, chatOnly: Boolean = false): CloudConversationReply? =
         withContext(Dispatchers.IO) {
             val text = question.trim()
+            lastConverseHttpStatus = 0
+            lastConverseErrorCode = ""
             if (!devicePlanner || !PlanPrivacy.validGoal(text) || text.codePointCount(0, text.length) > 512 ||
                 app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
                 !askingConversation.compareAndSet(false, true)) return@withContext null
@@ -456,12 +482,26 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                     !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive
                 }
                 val reply = withTimeoutOrNull(45_000) { access.conversationV33(text, permitted, chatOnly) }
-                    ?: return@withContext null
+                    ?: run {
+                        android.util.Log.w("MikaPlanV2", "converse_timeout chatOnly=$chatOnly")
+                        return@withContext null
+                    }
                 if (reply.needsDevice) reply
                 else CloudDisplay.text(reply.answer, "").takeIf(String::isNotBlank)?.let { CloudConversationReply(false, it) }
             } catch (cancel: CancellationException) {
                 throw cancel
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                val reason = if (e is CloudHttpError) {
+                    val safeCode = e.code.takeIf { Regex("[A-Z][A-Z0-9_]{1,63}").matches(it) } ?: "REDACTED"
+                    lastConverseHttpStatus = e.status
+                    lastConverseErrorCode = safeCode
+                    "http=${e.status} relay_code=$safeCode"
+                } else {
+                    lastConverseHttpStatus = 0
+                    lastConverseErrorCode = e.javaClass.simpleName
+                    "error_type=${e.javaClass.simpleName}"
+                }
+                android.util.Log.w("MikaPlanV2", "converse_failed chatOnly=$chatOnly $reason")
                 null
             } finally { askingConversation.set(false) }
         }
@@ -619,7 +659,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             return@withContext "TASK_CHANGED"
         val goal = input.trim()
         if (!CloudApi.validIntent(goal)) return@withContext "INVALID_GOAL"
-        if (!PlanPrivacy.validGoal(goal)) return@withContext "PLAN_LOCAL_PRIVACY"
+        if (!MikaSafety.permits(ReviewPoint.GOAL, goal)) return@withContext "CUSTOM_REVIEW"
         if (!submitting.compareAndSet(false, true)) return@withContext "SUBMIT_IN_PROGRESS"
         try {
             reviewLane.withLock {
@@ -635,6 +675,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 if (state.value.stopStorageUnavailable) return@withLock "E_STORAGE_UNAVAILABLE"
                 if (app.teachReady && app.teach.blocksTasks()) return@withLock "TEACHING_IN_PROGRESS"
                 val link = executionLink(origin)
+                val liveLink = AtomicReference(link)
                 val shellMode = link == null && folder == null && shellAlive()
                 if (link == null && !shellMode) return@withLock "E_STOP_IDENTITY_UNAVAILABLE"
                 if (folder != null && folder.ownerSession !== origin.epoch) return@withLock "TASK_CHANGED"
@@ -643,8 +684,11 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
                 var transferred = false
                 try {
                     val error = plans.start(goal, owner, link?.service, identityApi(origin), ticket, selected, folder) {
-                        val boundOk = if (link != null) {
-                            synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) && linkCurrent(link) }
+                        val currentLink = liveLink.get()
+                        val boundOk = if (currentLink != null) {
+                            synchronized(this@MikaCloudRuntime) {
+                                matchesIdentity(origin) && (linkCurrent(currentLink) || rebindPlanLink(origin, liveLink))
+                            }
                         } else {
                             synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) } && shellAlive()
                         }
@@ -664,6 +708,70 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
         } catch (_: Exception) {
             "DEVICE_NOT_READY"
         } finally { submitting.set(false) }
+    }
+
+    internal suspend fun resumeRecoverablePlan(selected: InputSelection): String? = withContext(Dispatchers.IO) {
+        if (!selected.canStart(plans.selection.value)) return@withContext "TASK_CHANGED"
+        if (!submitting.compareAndSet(false, true)) return@withContext "SUBMIT_IN_PROGRESS"
+        try {
+            reviewLane.withLock {
+                val origin = synchronized(this@MikaCloudRuntime) {
+                    ClaimIdentity(state.value.device?.id ?: return@withLock "DEVICE_NOT_ACTIVATED", identityEpoch,
+                        deviceToken ?: return@withLock "DEVICE_NOT_ACTIVATED")
+                }
+                val owner = CloudReceiptHistory.scopeKey(origin.owner) ?: return@withLock "DEVICE_NOT_ACTIVATED"
+                if (plans.busy || active != null || pending.isNotEmpty() || app.taskState.busy.value) return@withLock "DEVICE_BUSY"
+                if (state.value.accountReachable != true || !canClaim() || app.appAccess.sensitiveUi ||
+                    app.phone.smsLogin.privateLoginActive) return@withLock "DEVICE_NOT_READY"
+                val link = executionLink(origin)
+                val liveLink = AtomicReference(link)
+                val shellMode = link == null && shellAlive()
+                if (link == null && !shellMode) return@withLock "E_STOP_IDENTITY_UNAVAILABLE"
+                val revision = app.appAccess.current().revision
+                val ticket = TaskService.reserveStart() ?: return@withLock "DEVICE_BUSY"
+                var transferred = false
+                try {
+                    val err = plans.resumeRecoveredTask(
+                        scope = owner,
+                        source = link?.service,
+                        api = identityApi(origin),
+                        ticket = ticket,
+                        selected = selected,
+                        stopFenced = { tid -> stopFence.blocks(tid) || tid in locallyStopped },
+                        bindingCurrent = {
+                            val currentLink = liveLink.get()
+                            val boundOk = if (currentLink != null) {
+                                synchronized(this@MikaCloudRuntime) {
+                                    matchesIdentity(origin) && (linkCurrent(currentLink) || rebindPlanLink(origin, liveLink))
+                                }
+                            } else {
+                                synchronized(this@MikaCloudRuntime) { matchesIdentity(origin) } && shellAlive()
+                            }
+                            boundOk && canClaim() && !app.phone.smsLogin.privateLoginActive &&
+                                !(app.teachReady && app.teach.blocksTasks()) && !app.taskState.busy.value &&
+                                app.appAccess.current().let { it.available && it.revision == revision }
+                        },
+                    )
+                    transferred = err == null
+                    err
+                } finally {
+                    if (!transferred) TaskService.releaseStartReservation(ticket)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            "DEVICE_NOT_READY"
+        } finally { submitting.set(false) }
+    }
+
+    internal suspend fun endRecoverablePlan() = withContext(Dispatchers.IO) {
+        val origin = synchronized(this@MikaCloudRuntime) {
+            state.value.device?.id?.let { id -> deviceToken?.let { ClaimIdentity(id, identityEpoch, it) } }
+        } ?: return@withContext
+        val owner = CloudReceiptHistory.scopeKey(origin.owner) ?: return@withContext
+        plans.discardRecoveredTask(owner, identityApi(origin)) { tid -> latchLocalStop(tid) }
+        refresh()
     }
 
     suspend fun submitIntent(input: String, dashboardEntry: Boolean = false): String? =
@@ -731,6 +839,7 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             state.value.stopStorageUnavailable -> "E_STORAGE_UNAVAILABLE"
             review.value != null -> "DEVICE_BUSY"
             !CloudApi.validIntent(input) -> "INVALID_GOAL"
+            !MikaSafety.permits(ReviewPoint.GOAL, goal) -> "CUSTOM_REVIEW"
             app.teachReady && app.teach.blocksTasks() -> "TEACHING_IN_PROGRESS"
             MikaPause.get(app).paused() -> "MIKA_PAUSED"
             app.taskState.busy.value -> "DEVICE_BUSY"
@@ -994,6 +1103,24 @@ internal class MikaCloudRuntime(private val app: MikaApp) {
             if (unavailable) return null
             ExecutionLink(origin.owner, origin.epoch, service, connection, signer).also { claimLink = it }
         }
+    }
+
+    /** After a brief accessibility reconnect, bind a fresh link for the live plan.
+     * The in-flight proposal is discarded by the engine; this only restores the
+     * ability to observe again. A retired identity or missing signer stays closed. */
+    private fun rebindPlanLink(origin: ClaimIdentity, liveLink: AtomicReference<ExecutionLink?>): Boolean {
+        if (!matchesIdentity(origin)) return false
+        val service = ScreenAccessibility.instance.value ?: return false
+        val connection = service.cloudConnection ?: return false
+        val previous = liveLink.get() ?: return false
+        if (previous.owner != origin.owner || previous.epoch !== origin.epoch) return false
+        val requireSigner = state.value.device?.stopCapability == true
+        if (requireSigner && previous.signer == null) return false
+        if (state.value.device?.stopCapability != requireSigner) return false
+        val next = ExecutionLink(origin.owner, origin.epoch, service, connection, previous.signer)
+        claimLink = next
+        liveLink.set(next)
+        return linkCurrent(next)
     }
 
     private fun admissible(claim: PendingClaim): Boolean =

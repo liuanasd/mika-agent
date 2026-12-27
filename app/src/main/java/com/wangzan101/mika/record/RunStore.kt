@@ -131,7 +131,7 @@ class RunStore internal constructor(
             val summaryFile = File(dir, RUN_JSON)
             val summary = RunEvent.json.decodeFromString(RunSummary.serializer(), summaryFile.readText()).with(e)
             val text = RunEvent.json.encodeToString(RunSummary.serializer(), summary)
-            if (!AtomicFiles.write(summaryFile, text, durable = false, move = AtomicFiles.Move.Rename)) error("rename failed")
+            if (!AtomicFiles.write(summaryFile, text, durable = false, move = AtomicFiles.Move.AtomicThenRename, fallback = AtomicFiles.Fallback.DeleteAndRetry)) error("rename failed")
             if (e is RunEvent.OutcomeJudged) metrics.update(runId) { it.copy(judged = e.outcome) }
         }.onFailure { runCatching { Log.w(TAG, "could not append to run $runId", it) } }
     }
@@ -293,7 +293,7 @@ class RunHandle internal constructor(
         sinceSummary = 0
         safely("summary") {
             val text = RunEvent.json.encodeToString(RunSummary.serializer(), summary)
-            if (!AtomicFiles.write(File(dir, RunStore.RUN_JSON), text, durable = false, move = AtomicFiles.Move.Rename)) error("rename failed")
+            if (!AtomicFiles.write(File(dir, RunStore.RUN_JSON), text, durable = false, move = AtomicFiles.Move.AtomicThenRename, fallback = AtomicFiles.Fallback.DeleteAndRetry)) error("rename failed")
         }
     }
 

@@ -44,6 +44,8 @@ internal data class PlanStatus(
     @kotlinx.serialization.Transient val modelSummaryStep: Int = 0,
     // Ephemeral dashboard edit capability, not the network action ID or a grant to replay.
     @kotlinx.serialization.Transient val folderWindow: String? = null,
+    // Ephemeral sanitized summary of active Stage 6 preferences/experiences used for this task.
+    @kotlinx.serialization.Transient val activePreferenceNote: String = "",
 ) {
     val running get() = state == "RUNNING"
     val paused get() = state == "PAUSED"

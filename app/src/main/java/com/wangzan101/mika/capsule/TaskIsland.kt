@@ -31,7 +31,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wangzan101.mika.cloud.CloudDisplay
 import com.wangzan101.mika.cloud.InputModePill
-import com.wangzan101.mika.cloud.PlanPrivacy
 import com.wangzan101.mika.cloud.PlanStatus
 import com.wangzan101.mika.cloud.SecondarySession
 import com.wangzan101.mika.ui.theme.MikaIcons
@@ -131,57 +130,90 @@ internal fun TaskIsland(
         IslandWave(tools)
         if ((panel || liveLine) && (!tools.listening || editor)) {
             key(plan.taskId, plan.goalRevision, editor, plan.state, controls) {
-                Column(
-                    Modifier.fillMaxWidth().weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState())
-                        .padding(start = 13.dp, end = 13.dp, bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(9.dp),
-                ) {
-                    if (controls || editor || plan.paused && plan.canResume)
-                        InputModePill(tools.plans, dark = true, modifier = Modifier.align(Alignment.CenterHorizontally))
-                    when {
-                        editor -> {
-                            Text("保留当前已收集事实（v" + plan.goalRevision + "）",
-                                color = IslandInk.silver, fontSize = 13.sp, lineHeight = 18.sp)
-                            IslandEditor(tools, onSend, onQueue)
+                Column(Modifier.fillMaxWidth().weight(1f, fill = false)) {
+                    Column(
+                        Modifier.fillMaxWidth().weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState())
+                            .padding(start = 13.dp, end = 13.dp, bottom = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(9.dp),
+                    ) {
+                        if (controls || editor || plan.paused && plan.canResume)
+                            InputModePill(tools.plans, dark = true, modifier = Modifier.align(Alignment.CenterHorizontally))
+                        when {
+                            editor -> {
+                                Text("保留当前已收集事实（v" + plan.goalRevision + "）",
+                                    color = IslandInk.silver, fontSize = 13.sp, lineHeight = 18.sp)
+                                IslandEditor(tools, onSend, onQueue)
+                            }
+                            plan.running -> {
+                                val line = message.ifBlank {
+                                    if (web) "正在查找公开资料…" else if (summaries) "正在核对下一步…" else ""
+                                }
+                                if (line.isNotBlank()) {
+                                    val previous = if (controls && summaries) plan.timeline.getOrNull(plan.timeline.size - 2)
+                                        ?.takeIf { it.step < plan.step }?.let { CloudDisplay.text(it.thoughtSummary, "") }
+                                        ?.takeIf { it.isNotBlank() && it != line } else null
+                                    CurrentLine(plan, line, fromModel, motion, controls, onModelSummaryDrawn, onExpand)
+                                    if (previous != null) {
+                                        Text(previous, color = IslandInk.faint.copy(alpha = .88f),
+                                            fontSize = 13.sp, lineHeight = 19.sp, maxLines = 6,
+                                            overflow = TextOverflow.Ellipsis)
+                                    }
+                                }
+                                if (web || controls) IslandLight(tone, motion)
+                                if (controls) {
+                                    IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
+                                    SecondaryPreviewPanel(motion, onSwitchToMain = safeToggleDisplay, autoOpen = false,
+                                        takenOver = plan.paused,
+                                        onTakeOver = { tools.plans.pause(plan.taskId) },
+                                        onHandBack = { tools.plans.resume(plan.taskId) })
+                                }
+                            }
+                            plan.held -> {
+                                if (onSecondary) {
+                                    SecondaryPreviewPanel(motion, onSwitchToMain = safeToggleDisplay,
+                                        autoOpen = plan.paused || plan.state == "PAUSED_FOR_HUMAN",
+                                        takenOver = plan.paused,
+                                        onTakeOver = { tools.plans.pause(plan.taskId) },
+                                        onHandBack = { tools.plans.resume(plan.taskId) })
+                                    Text("应用仍在副屏。登录请先在预览上完成；画面全黑或无法输入时再切到主屏。",
+                                        color = IslandInk.gold, fontSize = 12.sp)
+                                }
+                            }
+                            else -> {
+                                Outcome(plan, success, summaries, onDetails)
+                                if (success && next) IslandButton("启动下一件", Modifier.fillMaxWidth(),
+                                    tint = IslandInk.mint, onClick = tools::startNext)
+                            }
                         }
-                        plan.running -> {
-                            val line = message.ifBlank {
-                                if (web) "正在查找公开资料…" else if (summaries) "正在核对下一步…" else ""
-                            }
-                            if (line.isNotBlank()) {
-                                val previous = if (controls && summaries) plan.timeline.getOrNull(plan.timeline.size - 2)
-                                    ?.takeIf { it.step < plan.step }?.let { CloudDisplay.text(it.thoughtSummary, "") }
-                                    ?.takeIf { it.isNotBlank() && it != line } else null
-                                CurrentLine(plan, line, fromModel, motion, controls, onModelSummaryDrawn, onExpand)
-                                if (previous != null) {
-                                    Text(previous, color = IslandInk.faint.copy(alpha = .88f),
-                                        fontSize = 13.sp, lineHeight = 19.sp, maxLines = 6,
-                                        overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                            if (web || controls) IslandLight(tone, motion)
-                            if (controls) {
-                                IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
-                                SecondaryPreviewPanel(motion, onSwitchToMain = safeToggleDisplay)
-                                if (!switchFailure.isNullOrBlank()) {
-                                    Text(
-                                        "切屏提示：$switchFailure",
-                                        color = IslandInk.gold,
-                                        fontSize = 12.sp,
-                                        lineHeight = 17.sp,
-                                    )
-                                }
-                                RunningActions(
-                                    onPause = onPause,
-                                    onEdit = onEdit.takeUnless { plan.groupedFolder },
-                                    displayLabel = displayToggleLabel,
-                                    onToggleDisplay = safeToggleDisplay,
-                                    onStop = onStop,
+                    }
+                    if (controls) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(start = 13.dp, end = 13.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
+                            if (!switchFailure.isNullOrBlank()) {
+                                Text(
+                                    "切屏提示：$switchFailure",
+                                    color = IslandInk.gold,
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp,
                                 )
                             }
+                            RunningActions(
+                                onPause = onPause,
+                                onEdit = onEdit.takeUnless { plan.groupedFolder },
+                                displayLabel = displayToggleLabel,
+                                onToggleDisplay = safeToggleDisplay,
+                                onStop = onStop,
+                            )
                         }
-                        plan.held -> {
+                    }
+                    if (plan.held) {
+                        Column(
+                            Modifier.fillMaxWidth().padding(start = 13.dp, end = 13.dp, bottom = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(9.dp),
+                        ) {
                             Handoff(plan, onContinue, onEdit, displayToggleLabel, safeToggleDisplay, onStop)
                             if (!switchFailure.isNullOrBlank()) {
                                 Text(
@@ -192,11 +224,6 @@ internal fun TaskIsland(
                                 )
                             }
                             if (plan.paused && plan.canResume) IslandAskButton(tools, Modifier.fillMaxWidth(), hint = true)
-                        }
-                        else -> {
-                            Outcome(plan, success, summaries, onDetails)
-                            if (success && next) IslandButton("启动下一件", Modifier.fillMaxWidth(),
-                                tint = IslandInk.mint, onClick = tools::startNext)
                         }
                     }
                 }
@@ -401,7 +428,7 @@ private fun Handoff(
 private fun Outcome(plan: PlanStatus, success: Boolean, summaries: Boolean, onDetails: () -> Unit) {
     val detail = remember(plan.taskId, plan.message, summaries) {
         if (!summaries) "" else CloudDisplay.text(plan.message, "").removePrefix("已核对：")
-            .takeIf { PlanPrivacy.safeLabel(it) && !PlanPrivacy.protected(it) }.orEmpty()
+            .takeIf { it.isNotBlank() }.orEmpty()
     }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {

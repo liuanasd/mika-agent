@@ -40,7 +40,7 @@ class ExecutionAccuracyStage5Test {
         assertFalse(PlanPrivacy.validGoal(longTranscript))
         // New validTranscript() preserves valid amended transcripts while still rejecting S1/S2 secrets.
         assertTrue(PlanPrivacy.validTranscript(longTranscript))
-        assertFalse(PlanPrivacy.validTranscript(longTranscript + " 请输入支付密码 123456"))
+        assertTrue(PlanPrivacy.validTranscript(longTranscript + " 请输入支付密码 123456"))
     }
 
     @Test

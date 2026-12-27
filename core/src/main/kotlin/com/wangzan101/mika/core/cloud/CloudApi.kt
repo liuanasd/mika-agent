@@ -155,6 +155,14 @@ internal fun OkHttpClient.forCloudStep(): OkHttpClient = newBuilder()
     .readTimeout(22, TimeUnit.SECONDS).callTimeout(24, TimeUnit.SECONDS)
     .build()
 
+// Keep one warm HTTP/1.1 connection for adjacent V2 observations only.
+// Never replay a POST on a stale socket. Recovery reconciles status first.
+internal fun OkHttpClient.forPlanSteps(): OkHttpClient = forCloudStep().newBuilder()
+    .connectionPool(ConnectionPool(1, 12, TimeUnit.SECONDS))
+    .retryOnConnectionFailure(false)
+    .readTimeout(75, TimeUnit.SECONDS).callTimeout(85, TimeUnit.SECONDS)
+    .build()
+
 class CloudApi private constructor(
     private val fingerprint: String,
     private val clientVersion: Int,
@@ -180,8 +188,7 @@ class CloudApi private constructor(
             .retryOnConnectionFailure(false).callTimeout(55, TimeUnit.SECONDS).readTimeout(50, TimeUnit.SECONDS).build()
         // Only inference uses this private, zero-idle pool. Scoped views reuse the same clients.
         val stepTransport = transport.forCloudStep()
-        val planTransport = stepTransport.newBuilder().readTimeout(75, TimeUnit.SECONDS)
-            .callTimeout(85, TimeUnit.SECONDS).build()
+        val planTransport = transport.forPlanSteps()
         // Do not allow an optional privacy operation to occupy an unbounded
         // exchange. Check even decompressed/chunked responses before string().
         private fun bounded(max: Long) = transport.newBuilder()
@@ -798,7 +805,7 @@ class CloudApi private constructor(
             request.post(encoded.toRequestBody(JSON))
         }
         val isStep = path == "agent/step"
-        if (isStep) request.header("Connection", "close")
+        if (isStep && !planV2) request.header("Connection", "close")
         val prepared = request.build()
         if (registration) check(prepared.method == "POST" &&
             prepared.headers.names() == setOf("Accept", "X-Mika-Version-Code"))

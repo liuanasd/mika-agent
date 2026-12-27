@@ -18,6 +18,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
@@ -106,12 +108,20 @@ internal class PlanProposal(
     }
 }
 
-private data class PlanReceipt(val id: String, val result: String, val reason: String = "", val resource: String = "") {
+@kotlinx.serialization.Serializable
+internal data class PlanReceipt(
+    val id: String,
+    val result: String,
+    val reason: String = "",
+    val resource: String = "",
+    val subgoal: V2SubgoalReceipt? = null,
+) {
     fun wire() = buildJsonObject {
         put("action_id", id)
         put("result", result)
         if (reason.isNotEmpty()) put("reason", reason)
         if (resource.isNotEmpty()) put("target_resource", resource)
+        subgoal?.let { put("subgoal_receipt_v1", it.wire()) }
     }
 }
 
@@ -164,7 +174,7 @@ internal class PlanJournal(private val prefs: SharedPreferences) {
  * restart. The agent cannot name a control that this device didn't offer in the very same frame. */
 internal class V2PlanEngine(
     private val app: MikaApp,
-    private val source: ScreenAccessibility?,
+    source: ScreenAccessibility?,
     private val scope: String,
     private val taskId: String,
     private val original: String,
@@ -172,14 +182,74 @@ internal class V2PlanEngine(
     private val client: CloudApi,
     private val journal: PlanJournal,
     private val valid: () -> Boolean,
+    private val displayAlive: () -> Boolean = valid,
+    private val persistLive: (Boolean) -> Unit = {},
+    private val auditBridge: V2RunAuditBridge? = null,
     private val render: (PlanStatus) -> Unit,
 ) {
-    private var goal = original
+    private var goal = V2Subgoals.currentWish(original)
+    @Volatile private var source: ScreenAccessibility? = source
+    private val turnMemory = V2TurnMemory()
+    private val visualMemory = V2VisualMemory()
+    private val subgoalTracker = V2SubgoalTracker.fromGoal(original)
+    private val rerouteTracker = V2AdReroute.RerouteTracker(maxTotal = 3)
+    internal val completedSubgoalCount get() = subgoalTracker.verifiedCount()
+    internal fun subgoalSnapshots(): List<V2SubgoalSnapshot> = subgoalTracker.snapshot()
+    internal fun restoreSubgoals(items: List<V2SubgoalSnapshot>) = subgoalTracker.restore(items)
+    internal fun recentTurnLines(): List<String> = turnMemory.serialize()
+    internal fun visualFrameIds(): List<String> = visualMemory.snapshot()
+    internal fun localCheckpoint(): String = recovery.checkpoint
+    internal fun localRevision(): Int = recovery.revision
+    internal fun localAcceptedStep(): Int = recovery.acceptedStep
+    internal fun lastActionIdValue(): String = beforeCall?.id.orEmpty()
+    internal fun isActionIssued(): Boolean = issued
+    internal fun isActionConfirmed(): Boolean = pendingReceipt?.result in setOf("APPLIED", "VERIFIED", "NO_CHANGE")
+    internal fun currentHoldReason(): String = holdReason
+    internal fun currentTargetPackage(): String = lastTargetApp?.pkg.orEmpty()
+    internal fun restoreTurns(lines: List<String>) = turnMemory.restore(lines)
+    internal fun restoreVisual(ids: List<String>) {
+        visualMemory.restore(ids)
+        lastVisual = null
+        lastVisualJpeg = null
+    }
+    internal fun durableReceipt(): PlanReceipt? = pendingReceipt?.takeIf {
+        pendingStep == recovery.acceptedStep && it.result in setOf("APPLIED", "NO_CHANGE") && !issued
+    }
+    internal fun restoreCheckpoint(saved: V2LiveRecord) {
+        require(saved.taskId == taskId && saved.scope == scope)
+        recovery.restoreLocal(saved.checkpoint, saved.revision, saved.acceptedStep)
+        attempted = saved.attempted
+        pendingStep = saved.acceptedStep
+        pendingReceipt = saved.confirmedReceipt
+        holdReason = saved.holdReason
+        // Never restore a screen or infer foreground identity from the old process.
+    }
     private val devPerception = V33DevPerception.start(app)
-    internal val secondary = SecondarySession(app, source, taskId, valid)
+    internal val secondary = SecondarySession(app, source, taskId, displayAlive)
     private fun createScreen(): PlanScreenDriver = source?.let { svc ->
-        V2PlanScreen(app, svc, apps, goal, valid, ::captureAudit, devPerception, secondary, taskId) { revision }
-    } ?: ShellPureVisionScreen(app, apps, goal, valid, ::captureAudit, secondary, taskId)
+        MainReadScreen.Native(V2PlanScreen(app, svc, apps, goal, valid, ::captureAudit, devPerception, secondary, taskId) { revision }, this)
+    } ?: MainReadScreen.Shell(ShellPureVisionScreen(app, apps, goal, valid, ::captureAudit, secondary, taskId), this)
+
+    internal fun canMoveForRead(): Boolean =
+        running() && displayAlive() && !issued && secondary.running &&
+            MainReadScreen.readStage(stage) && secondary.currentPackage() == lastTargetApp?.pkg
+
+    internal fun movedForRead() {
+        displayEpoch++
+        settleTargetOnMain = true
+        mainSettleTries = 0
+        resumeSecondaryAfterHold = false
+        Log.i("MikaSideDisplay", "task_id=$taskId epoch=$displayEpoch switch=MAIN display=0 recovery=AUTO_READ")
+    }
+
+    private fun rebindAccessibility() {
+        val live = ScreenAccessibility.instance.value
+        if (live != null && (source == null || source?.cloudConnection == null || source !== live)) {
+            source = live
+            secondary.rebindService(live)
+            screen = createScreen()
+        }
+    }
     private var screen: PlanScreenDriver = createScreen()
     private val recovery = V2PlanRecovery(taskId, SystemClock.elapsedRealtime())
     private val expires get() = recovery.expires
@@ -196,6 +266,7 @@ internal class V2PlanEngine(
     private var appCatalogLimit = 80
     private var pendingUserDemos: List<UserDemoRecorder.DemoStep> = emptyList()
     private var lastVisual: PlanFrame? = null
+    private var lastVisualJpeg: String? = null
     private var waitingOnPage = 0
     private var holdReason = ""
     val unresolved: Boolean get() = issued
@@ -213,6 +284,7 @@ internal class V2PlanEngine(
     private fun witnessed(frame: PlanFrame): Set<List<Any?>> =
         frame.items.filterNot { it.editable }.mapTo(mutableSetOf(), ::evidence)
     private var pendingReceipt: PlanReceipt? = null
+    private var pendingSubgoalReceipt: V2SubgoalReceipt? = null
     private var proof = ""
     private var landed = false
     private var touched = false
@@ -232,6 +304,14 @@ internal class V2PlanEngine(
     private val waitGate = InterruptibleWaitGate()
     private val pendingLiveRevision = java.util.concurrent.atomic.AtomicReference<String?>(null)
     @Volatile internal var lastTargetApp: PlanApp? = null
+    private var gameSurfaceSince = 0L
+    private var gameSurfaceSettled = false
+    private val displaySwitch = Mutex()
+    @Volatile private var displayEpoch = 0L
+    @Volatile private var frameEpoch = -1L
+    @Volatile private var settleTargetOnMain = false
+    private var mainSettleTries = 0
+    @Volatile private var resumeSecondaryAfterHold = false
 
     internal fun wakeForControl(reason: String) {
         waitGate.wake(reason)
@@ -276,7 +356,9 @@ internal class V2PlanEngine(
          * Immediately interruptible wait gate so amend / pause / stop / display-switch wake any
          * active wait in < 100ms instead of blocking until a long timer expires.
          */
-        internal class InterruptibleWaitGate {
+        internal class InterruptibleWaitGate(
+            private val onWaiterRegistered: (() -> Unit)? = null,
+        ) {
             private val active = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.CompletableDeferred<String>?>(null)
             private val pendingWake = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
@@ -304,6 +386,7 @@ internal class V2PlanEngine(
                     deferred.complete(raced)
                     return raced
                 }
+                onWaiterRegistered?.invoke()
                 return try {
                     withTimeoutOrNull(durationMs) { deferred.await() }
                 } finally {
@@ -315,6 +398,22 @@ internal class V2PlanEngine(
             "SCREEN_CHANGED", "STALE_FRAME", "UNSTABLE_SCREEN", "EXPIRED_FRAME", "DISPLAY_SWITCHED",
         )
         internal const val MAX_TRANSIENT_SCREEN_RETRIES = 6
+        internal fun localSessionChanged(error: CloudHttpError): Boolean =
+            error.status == 401 && error.code == "DEVICE_IDENTITY_CHANGED"
+        internal fun credentialFailureMessage(code: String): String =
+            if (code == "DEVICE_IDENTITY_CHANGED") "手机执行连接已变化，请重新开始这次任务。"
+            else "云端凭据已失效，请检查设备授权。"
+        internal fun exactLaunchGoal(goal: String, pkg: String, label: String): Boolean {
+            val match = Regex("""^(?:open\s+|打开\s*|启动\s*)(.+)$""", RegexOption.IGNORE_CASE)
+                .matchEntire(goal.trim().trimEnd('。', '！')) ?: return false
+            val target = match.groupValues[1].trim()
+            return target.isNotEmpty() && (target.equals(pkg, true) || target.equals(label, true))
+        }
+
+        /** Relay binds finish proof to the observation that issued it. A fresh L2
+         * OCR pass can jitter bounds and make a locally verified finish UNVERIFIED. */
+        internal fun reuseFinishReceipt(proof: String, issued: PlanFrame?, currentPkg: String): Boolean =
+            proof.isNotEmpty() && issued != null && issued.region != null && issued.pkg == currentPkg
 
         internal enum class GestureOutcomeState {
             NOT_ISSUED,
@@ -377,13 +476,32 @@ internal class V2PlanEngine(
          */
         internal fun didScreenActuallyChange(before: PlanFrame, after: PlanFrame): Boolean {
             if (after.obscured) return false
+            if (after.boundDisplay > 0 && after.window <= 0 && after.visualGate == VisualGate.DASHBOARD) return false
             if (before.boundDisplay != after.boundDisplay ||
                 before.pkg != after.pkg ||
                 before.window != after.window
             ) {
                 return true
             }
-            if (before.items.isNotEmpty() || after.items.isNotEmpty()) {
+            if (after.geometry?.fresh == false) return false
+            // A large uniform region can change hue without changing horizontal luma gradients.
+            val old = before.visualColors
+            val fresh = after.visualColors
+            if (old?.size == 64 && fresh?.size == 64) {
+                var changed = 0
+                for (i in 0 until 64) {
+                    val a = old[i]
+                    val b = fresh[i]
+                    val delta = kotlin.math.abs((a shr 16 and 255) - (b shr 16 and 255)) +
+                        kotlin.math.abs((a shr 8 and 255) - (b shr 8 and 255)) +
+                        kotlin.math.abs((a and 255) - (b and 255))
+                    if (delta >= 96 && ++changed >= 12) return true
+                }
+            }
+            // Missing post-action OCR is not a page transition. Compare the actual visual digests.
+            val visualOnly = before.items.isNotEmpty() && before.items.all { it.role == "OcrText" } &&
+                after.items.isEmpty() && before.region != null
+            if (!visualOnly && (before.items.isNotEmpty() || after.items.isNotEmpty())) {
                 if (before.items != after.items) return true
                 val shellStamp = before.stamp.startsWith("shell:") || after.stamp.startsWith("shell:")
                 if (!shellStamp && before.stamp != after.stamp) return true
@@ -483,6 +601,25 @@ internal class V2PlanEngine(
         }
     }
 
+    // Read-only evidence is local to this check. Do not adopt the visual crop as
+    // the next native observation or send its coordinates without the image.
+    private suspend fun verificationFrame(post: PlanFrame, prior: PlanFrame? = null): PlanFrame {
+        if ((post.boundDisplay <= 0 && (prior == null || screen !is MainReadScreen.Shell)) || post.obscured || !post.visualEligible ||
+            post.hasResultRegion() || post.items.size > 8 || post.items.any { it.role == "OcrText" } ||
+            post.evidenceText.any { it.isNotBlank() }) return post
+        if (screen is MainReadScreen.Shell) return if (prior != null) screen.afterVisual(prior, post) else post
+        if (!secondary.running || secondary.currentPackage() != post.pkg) return post
+        return try {
+            screen.observe(post, force = true, wantImage = true, settleAfterAction = true).use {
+                if (it.hasImage && it.frame.geometry?.fresh == true &&
+                    it.frame.boundDisplay == post.boundDisplay && secondary.currentPackage() == post.pkg)
+                    it.frame else post
+            }
+        } catch (halt: PlanHalt) {
+            if (halt.reason == "STALE_FRAME") post else throw halt
+        }
+    }
+
     private fun captureAudit(status: String) {
         if (!app.packageName.endsWith(".dev")) return
         val code = when (status) {
@@ -506,30 +643,63 @@ internal class V2PlanEngine(
      */
     internal suspend fun toggleDisplay(): String {
         waitGate.wake("toggle_display")
-        return if (secondary.running) {
-            if (secondary.switchToMainDisplay()) {
-                progress("已切到主屏继续运行")
-                "MAIN"
-            } else {
-                progress("切到主屏未成功，保持当前屏幕")
-                "FAILED"
-            }
-        } else {
-            val target = lastTargetApp
-                ?: apps.firstOrNull { it.pkg != app.packageName }
-                ?: return "NO_TARGET".also { progress("目标应用尚未打开，暂无法切到副屏") }
-            if (secondary.switchToSecondary(target)) {
-                progress("已切到副屏运行，主屏可自由使用")
+        return displaySwitch.withLock {
+            if (!displayAlive()) return@withLock "FAILED"
+            displayEpoch++
+            val target = lastTargetApp ?: apps.firstOrNull { it.pkg != app.packageName }
+            val result = if (secondary.running) {
+                if (secondary.switchToMainDisplay()) {
+                    settleTargetOnMain = true
+                    mainSettleTries = 0
+                    "MAIN"
+                } else "FAILED"
+            } else if (target == null) {
+                SecondarySession.reportSwitchFailed(true, "目标应用尚未打开，暂无法切到副屏")
+                "NO_TARGET"
+            } else if (secondary.switchToSecondary(target)) {
+                settleTargetOnMain = false
                 "SECONDARY"
-            } else {
-                progress("副屏切换未就绪（请确认内置 Shell 通道在线），继续在主屏运行")
-                "FAILED"
-            }
+            } else "FAILED"
+            if (result == "MAIN" || result == "SECONDARY") resumeSecondaryAfterHold = false
+            Log.i("MikaSideDisplay", "task_id=$taskId epoch=$displayEpoch switch=$result display="+secondary.displayId)
+            result
         }
+    }
+
+    private fun userHoldingMain(frame: PlanFrame): Boolean {
+        if (frame.boundDisplay != android.view.Display.DEFAULT_DISPLAY) return false
+        val tapAt = ScreenAccessibility.lastMainTapAt
+        return tapAt > 0L && android.os.SystemClock.uptimeMillis() - tapAt < 900L
+    }
+
+    private fun localTap(frame: PlanFrame, control: PlanControl): Boolean {
+        if (!MikaSafety.permits(ReviewPoint.LOCAL_ACTION, goal, frame.pkg, "tap", control.text)) return false
+        val box = control.screenBounds ?: return false
+        if (box.width() < 4 || box.height() < 4) return false
+        val helper = app.phone.hub.shell.value ?: return false
+        return runCatching { helper.injectTap(frame.boundDisplay, box.centerX(), box.centerY()) }.getOrDefault(false)
     }
 
     private fun running() = valid() && SystemClock.elapsedRealtime() < expires
     private fun requireCurrent() = planRequire(running(), "SESSION_CHANGED", "任务已停止或已过期。")
+    private suspend fun recoverLocalExecutionLink(): Boolean {
+        repeat(40) {
+            rebindAccessibility()
+            if (running()) return true
+            delay(100)
+        }
+        return running()
+    }
+    /** Dump/install can bounce Aura for about a second. Rebind before observing,
+     * otherwise the engine stays on the empty shell reader and Relay rejects L1. */
+    private suspend fun ensureAccessibilityBound() {
+        repeat(40) {
+            rebindAccessibility()
+            if (source != null && source === ScreenAccessibility.instance.value &&
+                source?.cloudConnection != null) return
+            delay(100)
+        }
+    }
     /** Recovery exists only inside the post-observation of one acknowledged non-write.
      * Never infer a display from a missing frame or consume a stale preflight after a pause. */
     private suspend fun backPastProtected(
@@ -593,6 +763,9 @@ internal class V2PlanEngine(
             modelSummaryStep = 0 // Local messages and reconnects never inherit model attribution.
         }
     private fun status(state: String, msg: String): PlanStatus {
+        if (state == "VERIFIED_DONE" || state == "FAILED") {
+            recordStage6Outcome(state, msg)
+        }
         val stage = when (state) {
             "VERIFIED_DONE" -> "任务完成"
             "PAUSED_FOR_HUMAN" -> "等待接管"
@@ -604,7 +777,8 @@ internal class V2PlanEngine(
             issued || (state == "UNKNOWN" && effects.isNotEmpty()), stageLabel = stage,
             goalRevision = revision, resumeAllowed = holdReason != "USER_PROHIBITION",
             modelSummaryStep = if (state == "RUNNING" && step == modelSummaryStep) step else 0,
-            thoughtSummary = if (state == "RUNNING") summary.ifBlank { msg } else msg, timeline = timeline)
+            thoughtSummary = if (state == "RUNNING") summary.ifBlank { msg } else msg, timeline = timeline,
+            activePreferenceNote = preferenceNote)
     }
     private fun progress(msg: String) = render(status("RUNNING", msg))
 
@@ -665,7 +839,125 @@ internal class V2PlanEngine(
     // A subsequent ON is for future tasks. Even a rapid OFF → ON permanently
     // retires this session's pending hints, matching the Relay epoch fence.
     private val experienceSession = app.cloud.experienceSetting.value?.takeIf { it.scope == scope && it.active }
-    private fun experienceActive() = experienceSession != null && app.cloud.experienceSetting.value === experienceSession
+    private val experienceReuseEnabled = app.cloud.v2ExperiencePrefs.reuseEnabled
+    private val intentTag = V2ExperienceStore.intentTag(V2Subgoals.currentWish(original))
+    private val activeHabits = if (experienceReuseEnabled) V2HabitBridge.loadCoreHabits(app) else emptyList()
+    // Phase 1 startup recall: candidate shortlist ONLY (requires live frame structure verification before applying).
+    private val experienceTracker: V2ExperienceSessionTracker = run {
+        val epoch = app.cloud.v2ExperienceStore.currentEpoch()
+        val candidates = if (experienceReuseEnabled) {
+            apps.flatMap { candidate ->
+                app.cloud.v2ExperienceStore.recall(
+                    ExperienceQuery(
+                        packageName = candidate.pkg,
+                        signingDigest = candidate.signer,
+                        appVersion = candidate.version,
+                        locale = java.util.Locale.getDefault().toLanguageTag(),
+                        orientation = "",
+                        intentTag = intentTag,
+                    ),
+                )
+            }
+        } else emptyList()
+        V2ExperienceSessionTracker(candidates, epoch).also { tracker ->
+            if (candidates.isNotEmpty() || activeHabits.isNotEmpty()) {
+                Log.i("MikaExperience", "task_id=$taskId ${tracker.telemetrySummary()} habits=${activeHabits.size}")
+            }
+        }
+    }
+    private val queriedLivePackages = mutableSetOf<String>()
+    private val observedApps = linkedMapOf<String, PlanApp>()
+    private data class Navigation(val app: PlanApp, val digest: String, val orientation: String, val token: String)
+    private var navigation: Navigation? = null
+    private var ranked: Triple<String, String, String>? = null
+    private val orientations = mutableMapOf<String, String>()
+    private fun orientationOf(frame: PlanFrame): String {
+        val g = frame.geometry ?: frame.nativeSource?.geometry
+        if (g != null) return if (g.displayWidth > g.displayHeight) "landscape" else "portrait"
+        val metrics = runCatching { secondary.metrics() }.getOrNull() ?: return ""
+        return if (metrics.widthPixels > metrics.heightPixels) "landscape" else "portrait"
+    }
+    private val observedAppStructures = linkedMapOf<String, String>()
+    private var experienceOutcomeRecorded = false
+    private var consecutiveUpstreamOutages = 0
+    private var lastFailureCode = ""
+    private val preferenceNote: String = buildList {
+        if (activeHabits.isNotEmpty()) add("${activeHabits.size} 条核心习惯")
+        if (experienceTracker.candidates.isNotEmpty()) add("${experienceTracker.candidates.size} 条候选经验")
+    }.takeIf { it.isNotEmpty() }?.let { "匹配到的本机偏好：" + it.joinToString(" · ") }.orEmpty()
+    private fun experienceActive() = experienceSession != null && app.cloud.experienceSetting.value === experienceSession && experienceReuseEnabled
+
+    private fun recordStage6Outcome(terminalState: String, msg: String) {
+        if (experienceOutcomeRecorded) return
+        experienceOutcomeRecorded = true
+        val succeeded = terminalState == "VERIFIED_DONE"
+        val reason = holdReason.ifBlank { msg.take(80) }
+        val infraFailure = !succeeded && V2ExperienceStore.isInfrastructureFailure(lastFailureCode, reason)
+        // Strict attribution: ONLY update entries that were ACTUALLY applied on a verified live frame.
+        if (!infraFailure) {
+            experienceTracker.appliedIds().forEach { appliedId ->
+                runCatching {
+                    app.cloud.v2ExperienceStore.recordOutcome(
+                        id = appliedId,
+                        succeeded = succeeded,
+                        taskId = taskId,
+                        sessionEpoch = experienceTracker.sessionEpoch,
+                    )
+                }
+            }
+        }
+        val counts = experienceTracker.telemetrySummary()
+        Log.i("MikaExperience", "task_id=$taskId terminal=$terminalState infra=$infraFailure $counts")
+        auditBridge?.localRunId?.takeIf { it.isNotBlank() }?.let { id ->
+            runCatching {
+                val dir = java.io.File(app.filesDir, "runs/$id")
+                if (dir.isDirectory) java.io.File(dir, "experience.txt").writeText(
+                    "reuse=$experienceReuseEnabled terminal=$terminalState infra=$infraFailure $counts\n")
+            }
+        }
+        // Bind recorded experience strictly to the actually observed target app, never blind apps.firstOrNull().
+        val route = navigation?.takeIf { succeeded && recovery.revision == 1 && recovery.note.isBlank() }
+        val target = route?.app ?: lastTargetApp ?: observedApps.values.lastOrNull() ?: return
+        val locale = java.util.Locale.getDefault().toLanguageTag()
+        val orientation = route?.orientation ?: orientations[target.pkg].orEmpty()
+        val targetStructure = route?.digest ?: observedAppStructures[target.pkg].orEmpty()
+        if (succeeded) {
+            val waypoints = listOfNotNull(route?.token)
+            runCatching {
+                app.cloud.v2ExperienceStore.recordSuccess(
+                    packageName = target.pkg,
+                    signingDigest = target.signer,
+                    appVersion = target.version,
+                    locale = locale,
+                    orientation = orientation,
+                    intentTag = intentTag,
+                    pageStructureDigest = targetStructure,
+                    entryWaypoints = waypoints,
+                    verifiableCondition = "VERIFIED_DONE",
+                    taskId = taskId,
+                    sessionEpoch = experienceTracker.sessionEpoch,
+                )
+            }
+        } else if (terminalState == "FAILED" && !infraFailure) {
+            val hints = timeline.mapNotNull { it.action.takeIf(String::isNotBlank) }.distinct().take(4)
+            runCatching {
+                app.cloud.v2ExperienceStore.recordFailure(
+                    packageName = target.pkg,
+                    signingDigest = target.signer,
+                    appVersion = target.version,
+                    locale = locale,
+                    orientation = orientation,
+                    intentTag = intentTag,
+                    failureReason = reason,
+                    rerouteHints = hints,
+                    pageStructureDigest = targetStructure,
+                    failureCode = lastFailureCode,
+                    taskId = taskId,
+                    sessionEpoch = experienceTracker.sessionEpoch,
+                )
+            }
+        }
+    }
 
     private fun body(frame: PlanFrame?, index: Int, receipt: PlanReceipt?, jpeg: String? = null) = buildJsonObject {
         require(jpeg == null || frame?.region != null)
@@ -699,8 +991,9 @@ internal class V2PlanEngine(
                 }
             }
         }
-        if (index == 1 && frame != null) {
-            val catalog = PlanApplications.catalog(app, appCatalogLimit)
+        if (frame != null) {
+            val catalog = PlanApplications.catalog(
+                app, appCatalogLimit, apps.map { it.pkg to it.label })
             if (catalog.isNotEmpty()) {
                 put("installed_apps", JsonArray(catalog.map { (pkg, label) ->
                     buildJsonObject {
@@ -723,7 +1016,17 @@ internal class V2PlanEngine(
         put("app_version", frame?.version.orEmpty())
         frame?.foreground?.let { put("foreground_app", it.publicInfo()) }
         put("apps", JsonArray(if (frame == null) emptyList() else apps.map(PlanApp::publicInfo)))
-        put("controls", JsonArray(frame?.items.orEmpty().map(PlanControl::projected)))
+        val controls = frame?.items.orEmpty()
+        val match = if (frame != null && recovery.revision == 1 && recovery.note.isEmpty() &&
+            proof.isEmpty() && noChange.isEmpty() && experienceReuseEnabled &&
+            app.cloud.v2ExperienceStore.reuseCurrent(experienceTracker.sessionEpoch))
+            experienceTracker.rankedWaypoint(frame.pkg, intentTag, controls) else null
+        ranked = null
+        val ordered = if (frame != null && match != null && controls.firstOrNull() != match.second) {
+            ranked = Triple(frame.id, match.second.ref, match.first)
+            listOf(match.second) + controls.filterNot { it === match.second }
+        } else controls
+        put("controls", JsonArray(ordered.map(PlanControl::projected)))
         put("capabilities", JsonArray(frame?.caps.orEmpty().map { JsonPrimitive(it) }))
         // Do not impersonate a legacy signed private grant. The device-wide, sanitized
         // experience lane is negotiated independently on every V2 request, including revisions.
@@ -760,19 +1063,53 @@ internal class V2PlanEngine(
                 " visionAvail=$visionAvailable force=$force controls=" + native.items.size + " waits=" + waitingOnPage)
         }
         val revisionAtRead = revision
-        val observation = if (proof.isNotEmpty()) V33Observation(source)
+        // Finish receipts must keep the same L2 observation that issued the proof.
+        // A new OCR pass can change bounds, and dropping the image turns the
+        // receipt into L1; either mismatch makes Relay mark UNVERIFIED.
+        val issuedFinish = lastVisual
+        val issuedJpeg = lastVisualJpeg
+        if (reuseFinishReceipt(proof, issuedFinish, source.pkg) && issuedFinish != null) {
+            val jpeg = issuedJpeg?.takeIf { issuedFinish.region != null }
+            // Relay rejects a reused frame_id as FRAME_REPLAYED. Keep the issued
+            // L2 controls and image, but mint a fresh observation id for the receipt.
+            val receiptFrame = PlanFrame(
+                issuedFinish.pkg, issuedFinish.version, issuedFinish.stamp, issuedFinish.window,
+                issuedFinish.generation, issuedFinish.items, id = newPlanId(),
+                foreground = issuedFinish.foreground, nodeCount = issuedFinish.nodeCount,
+                visualGate = issuedFinish.visualGate, region = issuedFinish.region,
+                nativeSource = issuedFinish.nativeSource, localTitleDigest = issuedFinish.localTitleDigest,
+                loadingIndicator = issuedFinish.loadingIndicator, boundDisplay = issuedFinish.boundDisplay,
+                nativeTaps = issuedFinish.nativeTaps, geometry = issuedFinish.geometry,
+                supportsMultiTouch = issuedFinish.supportsMultiTouch,
+            )
+            val request = body(receiptFrame, index, pendingReceipt, jpeg)
+            return PlannedStep(receiptFrame, live.planV2(request, onProgress = ::streamed), jpeg != null)
+        }
+        val keepFinishVision = proof.isNotEmpty() && preferL2Vision && visionAvailable &&
+            source.pkg != app.packageName
+        val observation = if (proof.isNotEmpty() && !keepFinishVision) V33Observation(source)
             else screen.observe(source, force, visionAvailable, refreshAllowed = {
                 running() && !issued && revision == revisionAtRead && step == index &&
-                    recovery.note.isEmpty() && proof.isEmpty()
+                    recovery.note.isEmpty() && (proof.isEmpty() || keepFinishVision)
             })
         observation.use {
             val captured = it.frame
-            val image = proof.isEmpty() && visionAvailable && it.hasImage
+            val image = (proof.isEmpty() || keepFinishVision) && visionAvailable && it.hasImage
             var frame = if (image) captured else V33PlanProjection.textOnly(captured)
+            if (!image) frame = V33PlanProjection.withoutOrphanOcr(frame)
             requireCurrent()
             currentCoroutineContext().ensureActive()
             if (frame.region != null && proof.isEmpty() && image) {
                 lastVisual = frame
+                lastVisualJpeg = it.jpeg()
+                visualMemory.recordFrame(
+                    frameId = frame.id,
+                    step = index,
+                    displayId = frame.boundDisplay,
+                    dHash = frame.localTitleDigest.orEmpty(),
+                    obscured = frame.obscured,
+                )
+                persistLive(true)
             }
             devPerception?.level(when {
                 frame.region == null -> V33DevPerception.Level.L1
@@ -788,6 +1125,25 @@ internal class V2PlanEngine(
             // Bind the response to the actual request, not to the last known
             // gateway capability. An OCR_NEEDED retry is a fresh, text-only offer.
             suspend fun submit(jpeg: String?): PlannedStep {
+                // The shell has no native tree. Bind recall to the controls from this JPEG,
+                // not the empty pre-capture frame or another page of this package.
+                if (jpeg != null && screen is MainReadScreen.Shell && frame.items.isNotEmpty()) {
+                    val pkg = frame.pkg
+                    val structure = V2ExperienceStore.structureDigest(pkg, frame.items.mapNotNull {
+                        V2ExperienceStore.navigationToken(it)
+                    })
+                    if (structure.isNotBlank()) observedAppStructures[pkg] = structure
+                    else observedAppStructures.remove(pkg)
+                    val liveApp = frame.foreground
+                    if (experienceReuseEnabled && liveApp != null &&
+                        app.cloud.v2ExperienceStore.reuseCurrent(experienceTracker.sessionEpoch)) {
+                        experienceTracker.evaluateLiveFrame(ExperienceQuery(
+                            packageName = pkg, signingDigest = liveApp.signer, appVersion = liveApp.version,
+                            locale = java.util.Locale.getDefault().toLanguageTag(),
+                            orientation = orientationOf(frame), intentTag = intentTag, pageStructureDigest = structure,
+                        ))
+                    }
+                }
                 val request = body(frame, index, pendingReceipt, jpeg)
                 val offered = jpeg != null // CloudApi separately verifies the exact HTTP response negotiation.
                 return PlannedStep(frame, live.planV2(request, onProgress = ::streamed), offered)
@@ -816,6 +1172,23 @@ internal class V2PlanEngine(
         progress(summary)
     }
 
+    private fun recoveringFor(e: Exception) {
+        if (pendingReceipt?.result == "HELD") return
+        when {
+            V2PlanRecovery.isUpstreamModelOutage(e) -> {
+                label = "模型重试中"
+                summary = "云端模型暂时不可用，正在重试（未重复操作）…"
+                progress(summary)
+            }
+            e is CloudHttpError && e.status == 429 -> {
+                label = "云端限流"
+                summary = "云端模型暂时限流，正在排队重试（未重复操作）…"
+                progress(summary)
+            }
+            else -> recovering()
+        }
+    }
+
     private fun traceCheckpoint(mode: String) {
         if (app.packageName.endsWith(".dev")) Log.i("MikaPlanV2", "task_id=" + taskId +
             " step=" + recovery.acceptedStep + " goal_revision_id=" + revision +
@@ -832,6 +1205,9 @@ internal class V2PlanEngine(
     /** STATUS never consumes another preflight. Any action already sent into Android
      * must have an authentic receipt or remain uncertain, not get replayed. */
     private suspend fun reconnect(live: CloudApi, human: Boolean): PlanStatus? {
+        visualMemory.invalidateAfterRelayRestart()
+        lastVisual = null
+        lastVisualJpeg = null
         val cursor = recovery.status(live, expires, ::running, ::recovering)
         traceCheckpoint(cursor.mode)
         if (cursor.revised) expanded = false
@@ -931,15 +1307,42 @@ internal class V2PlanEngine(
                 require(acceptingRevision && PlanPrivacy.validGoal(addition))
                 recovery.enqueue(addition)
                 goal += "；补充要求：" + addition
+                subgoalTracker.applyAmendment(addition)
+                persistLive(true)
             }
             delay(300)
+            val stalls = V2ProgressCounter()
+            var rejectedFrameStep = -1
             var resync = attempted
             var human = resuming
             var frame: PlanFrame? = null
             if (!attempted) step = 1
             while (true) {
                 try {
+                    ensureAccessibilityBound()
                     requireCurrent()
+                    val epoch = displaySwitch.withLock { displayEpoch }
+                    if (frameEpoch != epoch) {
+                        frameEpoch = epoch
+                        frame = null
+                        lastVisual = null
+                        lastVisualJpeg = null
+                        waitingOnPage = 0
+                        burst.clear()
+                        gameSurfaceSince = 0L
+                        gameSurfaceSettled = false
+                    }
+                    if (human && resumeSecondaryAfterHold && IslandPreferences.secondary(app) &&
+                        !secondary.running && lastTargetApp != null) {
+                        resumeSecondaryAfterHold = false
+                        secondary.userPrefersMain = false
+                        if (secondary.switchToSecondary(lastTargetApp!!)) {
+                            progress("已交还副屏继续运行")
+                            frame = null
+                            delay(280L)
+                            continue
+                        }
+                    }
                     if (resync) {
                         burst.clear()
                         reconnect(live, human)?.let { return it }
@@ -954,13 +1357,71 @@ internal class V2PlanEngine(
                         if (acceptingRevision && PlanPrivacy.validGoal(liveNote)) {
                             recovery.enqueue(liveNote)
                             goal += DISPLAY_AMENDMENT + liveNote
+                            subgoalTracker.applyAmendment(liveNote)
+                            persistLive(true)
                             progress("已收到补充，正在切换到新方向…")
                         }
                     }
                     expandForNote()
-                    val sourceFrame = frame ?: screen.stable()
+                    // Enforce fresh live capture whenever visual memory was invalidated by Relay restart/reconnect.
+                    if (visualMemory.requiresFreshObservation()) {
+                        frame = null
+                        lastVisual = null
+                        lastVisualJpeg = null
+                    }
+                    val requestedTarget = lastTargetApp
+                    var sourceFrame = frame ?: screen.stable()
+                    if (epoch != displayEpoch) continue
+                    if (settleTargetOnMain && requestedTarget != null && !secondary.running) {
+                        if (sourceFrame.obscured || sourceFrame.pkg != requestedTarget.pkg) {
+                            frame = null
+                            if (++mainSettleTries <= 5) {
+                                delay(240L)
+                                continue
+                            }
+                            mainSettleTries = 0
+                            return status("PAUSED_FOR_HUMAN", "目标应用未在主屏前台，请打开目标应用后继续。")
+                        }
+                        settleTargetOnMain = false
+                    }
                     if (sourceFrame.pkg.isNotBlank() && sourceFrame.pkg != app.packageName) {
-                        apps.firstOrNull { it.pkg == sourceFrame.pkg }?.let { lastTargetApp = it }
+                        val liveApp = sourceFrame.foreground
+                            ?: apps.firstOrNull { it.pkg == sourceFrame.pkg }
+                        if (liveApp != null) {
+                            if (resuming && !sourceFrame.obscured && sourceFrame.nativeReady &&
+                                apps.any { it.pkg == liveApp.pkg && it.signer == liveApp.signer } &&
+                                subgoalTracker.verifiedCount() > 0) landed = true
+                            lastTargetApp = liveApp
+                            observedApps[liveApp.pkg] = liveApp
+                        }
+                        // Phase 2 live structure verification of candidate experiences on the ACTUAL frame.
+                        orientations[sourceFrame.pkg] = orientationOf(sourceFrame)
+                        val liveDigest = V2ExperienceStore.structureDigest(
+                            sourceFrame.pkg,
+                            sourceFrame.items.map { "${it.role}:${it.resource}" },
+                        )
+                        if (liveDigest.isNotEmpty()) {
+                            observedAppStructures[sourceFrame.pkg] = liveDigest
+                        }
+                        if (experienceReuseEnabled && liveApp != null &&
+                            app.cloud.v2ExperienceStore.reuseCurrent(experienceTracker.sessionEpoch)) {
+                            if (queriedLivePackages.add(liveApp.pkg)) {
+                                experienceTracker.includeCandidates(app.cloud.v2ExperienceStore.recall(
+                                    ExperienceQuery(liveApp.pkg, liveApp.signer, liveApp.version, intentTag = intentTag)
+                                ))
+                            }
+                            experienceTracker.evaluateLiveFrame(
+                                ExperienceQuery(
+                                    packageName = liveApp.pkg,
+                                    signingDigest = liveApp.signer,
+                                    appVersion = sourceFrame.version.ifBlank { liveApp.version },
+                                    locale = java.util.Locale.getDefault().toLanguageTag(),
+                                    orientation = orientations[sourceFrame.pkg].orEmpty(),
+                                    intentTag = intentTag,
+                                    pageStructureDigest = liveDigest,
+                                ),
+                            )
+                        }
                     }
                     val handoffTarget = lastTargetApp
                     if (handoffTarget != null && shouldAutoHandoffToSecondary(
@@ -982,10 +1443,102 @@ internal class V2PlanEngine(
                             continue
                         }
                     }
-                    if (recovery.checkpoint.isEmpty()) {
-                        planRequire(!sourceFrame.obscured && sourceFrame.pkg == app.packageName,
-                            "STALE_ENTRY", "请在 Mika 首页开始任务。")
+                    if (landed && lastTargetApp != null && !secondary.running && !secondary.userPrefersMain &&
+                        IslandPreferences.secondary(app) && recovery.checkpoint.isNotEmpty() &&
+                        sourceFrame.pkg == lastTargetApp!!.pkg) {
+                        if (secondary.switchToSecondary(lastTargetApp!!)) {
+                            frame = null
+                            progress("已在副屏继续，主屏可自由使用")
+                            delay(280L)
+                            continue
+                        }
                     }
+                    if (recovery.checkpoint.isEmpty()) {
+                        planRequire(!sourceFrame.obscured, "STALE_ENTRY", "当前屏幕无法开始这次任务。")
+                    }
+                    if (sourceFrame.boundDisplay != android.view.Display.DEFAULT_DISPLAY &&
+                        sourceFrame.region == null &&
+                        sourceFrame.items.size <= 8 && sourceFrame.visualEligible) {
+                        val seen = runCatching {
+                            screen.observe(
+                                sourceFrame, force = true, wantImage = true,
+                                refreshAllowed = { running() },
+                            )
+                        }.getOrNull()
+                        if (seen != null) {
+                            // Keep region unset. Adopting the capture crop makes the
+                            // next planner observe() reject the frame as stale, so the
+                            // privacy tap never reaches a fresh lobby read.
+                            val recognized = seen.frame.items.filter { it.role == "OcrText" }
+                            val loading = seen.frame.loadingIndicator
+                            seen.close()
+                            if (recognized.isNotEmpty()) {
+                                sourceFrame = PlanFrame(
+                                    sourceFrame.pkg, sourceFrame.version, sourceFrame.stamp,
+                                    sourceFrame.window, sourceFrame.generation,
+                                    V33PlanProjection.attachIslandOcr(sourceFrame.items, recognized),
+                                    foreground = sourceFrame.foreground,
+                                    nodeCount = maxOf(sourceFrame.nodeCount, recognized.size),
+                                    visualGate = sourceFrame.visualGate,
+                                    region = null,
+                                    nativeSource = sourceFrame.nativeSource,
+                                    localTitleDigest = seen.frame.localTitleDigest ?: sourceFrame.localTitleDigest,
+                                    visualColors = seen.frame.visualColors,
+                                    loadingIndicator = sourceFrame.loadingIndicator || loading,
+                                    boundDisplay = sourceFrame.boundDisplay,
+                                    nativeTaps = sourceFrame.nativeTaps,
+                                    geometry = sourceFrame.geometry,
+                                    supportsMultiTouch = sourceFrame.supportsMultiTouch,
+                                )
+                            }
+                        }
+                    }
+                    val adSkip = V2AdReroute.skipControl(sourceFrame.items)
+                    val failRetry = V2AdReroute.failRetry(sourceFrame.items)
+                    val privacyAgree = V2AdReroute.gamePrivacyAgree(sourceFrame.items)
+                    val reroute = adSkip ?: failRetry ?: privacyAgree
+                    val rerouteDigest = pageContextDigest(sourceFrame, deliveredVisualDigests)
+                    if (reroute != null && proof.isBlank() &&
+                        rerouteTracker.canAttempt(sourceFrame.pkg, rerouteDigest, reroute.text) &&
+                        !userHoldingMain(sourceFrame) && displaySwitch.withLock {
+                            displayEpoch == epoch && localTap(sourceFrame, reroute)
+                        }) {
+                        rerouteTracker.record(sourceFrame.pkg, rerouteDigest, reroute.text)
+                        frame = null
+                        progress(when {
+                            adSkip != null -> "已关闭广告，继续当前任务。"
+                            failRetry != null -> "失败页已重试，继续当前任务。"
+                            else -> "已处理游戏协议弹窗，继续当前任务。"
+                        })
+                        persistLive(true)
+                        delay(if (privacyAgree != null) 900L else 280L)
+                        continue
+                    }
+                    if (adSkip != null || failRetry != null) {
+                        progress(if (adSkip != null) "检测到广告关闭入口，先换路再继续。"
+                            else "当前是失败页，先重试或换入口。")
+                    }
+                    val onGameCanvas = sourceFrame.boundDisplay != android.view.Display.DEFAULT_DISPLAY &&
+                        sourceFrame.items.size <= 3 && lastTargetApp != null &&
+                        sourceFrame.pkg == lastTargetApp!!.pkg
+                    if (onGameCanvas && !gameSurfaceSettled &&
+                        V2AdReroute.gamePrivacyAgree(sourceFrame.items) == null) {
+                        if (gameSurfaceSince == 0L) gameSurfaceSince = SystemClock.elapsedRealtime()
+                        val waited = SystemClock.elapsedRealtime() - gameSurfaceSince
+                        if (waited < 12_000L && sourceFrame.loadingIndicator) {
+                            frame = null
+                            progress("游戏画面还在加载，先等它稳定后再继续。")
+                            delay((12_000L - waited).coerceIn(600L, 2_500L))
+                            continue
+                        }
+                        gameSurfaceSettled = true
+                    } else if (!onGameCanvas) {
+                        gameSurfaceSince = 0L
+                    }
+                    if (subgoalTracker.size() > 1) {
+                        progress("当前子目标：" + subgoalTracker.currentText(goal))
+                    }
+                    if (displayEpoch != epoch) continue
                     val index = step
                     require(index > 0)
                     val steering = recovery.note.isNotEmpty() && recovery.checkpoint.isNotEmpty()
@@ -1006,11 +1559,15 @@ internal class V2PlanEngine(
                         timeline = timeline.takeLast(2047) + PlanTimelineStep(index, label, summary)
                     }
                     progress(summary)
-                    attempted = true
+                    if (!attempted) {
+                        attempted = true
+                        persistLive(true)
+                    }
                     stage = "PLAN"
                     tool = "none"
                     latestModelThought = ""
                     val started = SystemClock.elapsedRealtime()
+                    val connectionAtPlan = source?.cloudConnection
                     val (observed, response, regionOffered) = try {
                         plan(live, sourceFrame, index)
                     } catch (e: PlanHalt) {
@@ -1024,8 +1581,18 @@ internal class V2PlanEngine(
                         throw e
                     }
                     val received = SystemClock.elapsedRealtime()
+                    Log.i("MikaPlanV2", "task_id=$taskId step=$index plan_ms=" + (received - started))
+                    consecutiveUpstreamOutages = 0
+                    stalls.replyReceived()
                     requireCurrent()
                     currentCoroutineContext().ensureActive()
+                    if (source != null && connectionAtPlan != null && source!!.cloudConnection !== connectionAtPlan) {
+                        // A reply that crossed an accessibility reconnect is not a grant.
+                        rebindAccessibility()
+                        frame = null
+                        resync = true
+                        continue
+                    }
                     if ("state" in response) {
                         val state = planState(response, taskId, index)
                         return when {
@@ -1050,6 +1617,10 @@ internal class V2PlanEngine(
                         kotlinx.serialization.json.JsonObject(response + ("text" to kotlinx.serialization.json.JsonPrimitive(resolved!!)))
                     } else response
                     val action = PlanProposal(decodedResponse, taskId, observed, index, regionOffered)
+                    val planLatencyMs = (received - started).coerceAtLeast(0L)
+                    if (action.type != "finish" && action.type != "fail") {
+                        auditBridge?.recordPlanReply(index, planLatencyMs, action.type, observed.pkg.ifBlank { null })
+                    }
                     DevTraceLog.i("MikaPlanV2", "task_id=$taskId step=$index proposed=${action.type}" +
                         " ref=${action.targetRef} xy=${action.x},${action.y} dir=${action.direction}" +
                         " visAvail=${response["vision_available"]}")
@@ -1089,10 +1660,12 @@ internal class V2PlanEngine(
                     }
                     require(used.add(action.id))
                     val revised = recovery.accept(response, index, steering, received)
+                    persistLive(true)
                     if (revised || steering) {
                         burst.clear()
                         waitingOnPage = 0
                         lastVisual = null
+                        lastVisualJpeg = null
                     }
                     if (observed.region == null && index == 2 && action.type == "tap" &&
                         experienceActive() && app.packageName.endsWith(".dev")) {
@@ -1138,7 +1711,19 @@ internal class V2PlanEngine(
                         noChange = ""
                         uncertainReason = ""
                         stage = "GUARD"
-                        frame = apply(live, observed, action, deadline)
+                        val toolStartMs = SystemClock.elapsedRealtime()
+                        if (action.type !in setOf("finish", "fail", "wait", "observe")) {
+                            val item = target ?: PlanPrivacy.hitControlAt(observed.items, action.x, action.y)
+                            if (!MikaSafety.permits(ReviewPoint.ACTION, goal,
+                                    if (action.type == "open_app") action.packageName else observed.pkg,
+                                    action.type, item?.text.orEmpty()))
+                                throw PlanHalt("CUSTOM_REVIEW", "自定义接口未通过本次操作。", "HELD")
+                        }
+                        frame = displaySwitch.withLock {
+                            if (epoch != displayEpoch) throw PlanHalt("DISPLAY_SWITCHED", "屏幕已切换，旧动作未发出。")
+                            apply(live, observed, action, deadline)
+                        }
+                        val toolDurationMs = (SystemClock.elapsedRealtime() - toolStartMs).coerceAtLeast(0L)
                         val isAntiBanCooldownWait = action.type == "wait" && currentStepAntiBanWait
                         waitingOnPage = if (action.type in setOf("wait", "observe") && !isAntiBanCooldownWait &&
                             frame.sameObservationSurface(observed)) minOf(2, waitingOnPage + 1) else 0
@@ -1149,7 +1734,39 @@ internal class V2PlanEngine(
                             else -> "APPLIED"
                         }
                         val receiptReason = if (uncertainReason.isNotEmpty()) uncertainReason else noChange
-                        pendingReceipt = PlanReceipt(action.id, receiptResult, receiptReason, target?.resource.orEmpty())
+                        val frameChanged = frame?.let { didScreenActuallyChange(observed, it) } ?: false
+                        val activeSubgoalId = subgoalTracker.current()?.id.orEmpty()
+                        val checkedFrame = frame?.let { post ->
+                            if (proof.isBlank() && receiptResult == "APPLIED" && frameChanged &&
+                                screen is MainReadScreen.Native && subgoalTracker.size() > 1 && !subgoalTracker.allVerified())
+                                verificationFrame(post) else post
+                        }
+                        val subgoalReceipt = if (proof.isNotBlank()) {
+                            pendingSubgoalReceipt.also { pendingSubgoalReceipt = null }
+                        } else {
+                            subgoalTracker.evaluateStep(
+                                step = index,
+                                pkg = frame?.pkg ?: observed.pkg,
+                                actionType = action.type,
+                                receiptResult = receiptResult,
+                                frameChanged = frameChanged,
+                                visibleLabels = checkedFrame?.verificationLabels().orEmpty(),
+                                pageDigest = checkedFrame?.let { pageContextDigest(it, deliveredVisualDigests) }.orEmpty(),
+                                isTargetApp = (frame?.pkg ?: observed.pkg).let { it.isNotBlank() && it != app.packageName },
+                            )
+                        }
+                        pendingReceipt = PlanReceipt(action.id, receiptResult, receiptReason, target?.resource.orEmpty(), subgoalReceipt)
+                        if (action.type != "finish" && action.type != "fail") {
+                            auditBridge?.recordToolExecution(
+                                step = index,
+                                tool = action.type,
+                                durationMs = toolDurationMs,
+                                ok = receiptResult in setOf("APPLIED", "VERIFIED", "NO_CHANGE"),
+                                changed = frameChanged,
+                                waitMs = if (action.type == "wait") (action.durationMs?.toLong() ?: 0L).coerceAtMost(toolDurationMs) else 0L,
+                                appPackage = frame?.pkg ?: observed.pkg,
+                            )
+                        }
                         if (receiptResult in setOf("APPLIED", "VERIFIED")) {
                             lastCompletedRawAction = action.type
                             lastCompletedResult = receiptResult
@@ -1162,8 +1779,34 @@ internal class V2PlanEngine(
                         pendingReceipt?.let { presentReceipt(it.result, it.reason) }
                         recovery.progressed()
                         consecutiveTransientErrors = 0
+                        frame?.let { afterFrame ->
+                            turnMemory.record(
+                                step = step,
+                                pkg = afterFrame.pkg,
+                                action = action.type,
+                                result = receiptResult,
+                                labels = afterFrame.items.map { it.text },
+                                subgoalId = activeSubgoalId,
+                                obscured = afterFrame.obscured,
+                            )
+                        }
+                        persistLive(true)
                         step++
+                        if (!issued && stalls.unchangedNavigation(observed.pkg, action.type, receiptResult)) {
+                            return status("PAUSED_FOR_HUMAN", "连续多次导航未改变页面，已暂停。可切换页面后继续，或补充操作方向。")
+                        }
                     } catch (e: PlanHalt) {
+                        if (action.type != "finish" && action.type != "fail") {
+                            auditBridge?.recordToolExecution(
+                                step = index,
+                                tool = action.type,
+                                durationMs = 0L,
+                                ok = false,
+                                changed = false,
+                                waitMs = 0L,
+                                appPackage = observed.pkg,
+                            )
+                        }
                         lastCompletedRawAction = ""
                         lastCompletedResult = "NO_CHANGE"
                         if (!issued && (!touched || e.reason == "DISPLAY_SWITCHED") && e.reason in TRANSIENT_SCREEN_REASONS) {
@@ -1208,6 +1851,7 @@ internal class V2PlanEngine(
                     }
                     if (e.verdict == "HELD") {
                         UserDemoRecorder.start(taskId)
+                        if (e.reason == "PROTECTED_SCREEN") resumeSecondaryAfterHold = true
                         if (app.packageName.endsWith(".dev"))
                             Log.i("MikaPlanV2", "task_id=$taskId step=$step privacy_hold rule=${e.reason} class=" +
                                 e.privacy.ifEmpty { "S1S2_OR_UNCLASSIFIED" })
@@ -1215,7 +1859,69 @@ internal class V2PlanEngine(
                     }
                     throw e
                 } catch (e: Exception) {
-                    recovery.backoff(e, ::recovering)
+                    if (e is CloudHttpError && localSessionChanged(e) && recoverLocalExecutionLink()) {
+                        recovering()
+                        resync = true
+                        frame = null
+                        continue
+                    }
+                    val retryReason = when (e) {
+                        is CloudHttpError -> {
+                            val safeCode = e.code.takeIf { Regex("[A-Z][A-Z0-9_]{1,63}").matches(it) } ?: "REDACTED"
+                            lastFailureCode = safeCode
+                            "http=${e.status} relay_code=$safeCode"
+                        }
+                        is PlanHalt -> {
+                            lastFailureCode = e.reason
+                            "reason=${e.reason}"
+                        }
+                        else -> {
+                            lastFailureCode = e.javaClass.simpleName
+                            "error_type=${e.javaClass.simpleName}"
+                        }
+                    }
+                    Log.w("MikaPlanV2", "task_id=$taskId step=$step stage=$stage retry_backoff $retryReason")
+                    if (e is CloudHttpError && DisplaySwitchPolicy.retryFrame(
+                            e.status, e.code, issued, proof.isNotEmpty(), stage)) {
+                        if (rejectedFrameStep == step) {
+                            persistLive(true)
+                            return status("PAUSED_FOR_HUMAN", "应用画面仍与任务不一致，已保留进度，请确认目标应用后继续。")
+                        }
+                        rejectedFrameStep = step
+                        frame = null
+                        lastVisual = null
+                        lastVisualJpeg = null
+                        burst.clear()
+                        resync = true
+                        progress("应用画面已变化，正在核对检查点并重新识屏。")
+                        delay(350L)
+                        continue
+                    }
+                    if (!issued && stage == "PLAN" && e is CloudHttpError && stalls.invalidPlan(step, e.code)) {
+                        persistLive(true)
+                        return status("PAUSED_FOR_HUMAN", "第 $step 步连续未收到有效规划，已保留进度。稍后继续将重新核对检查点。")
+                    }
+                    if (V2PlanRecovery.isUpstreamModelOutage(e)) {
+                        consecutiveUpstreamOutages++
+                        if (V2PlanRecovery.shouldFastFailPreActionUpstream(consecutiveUpstreamOutages, step, issued, touched)) {
+                            val cancelResp = withContext(NonCancellable) {
+                                withTimeoutOrNull(4_000) { runCatching { client.cancelPlanV2(taskId) }.getOrNull() }
+                            }
+                            val cancelConfirmed = cancelResp != null &&
+                                runCatching { planState(cancelResp, taskId) == "CANCELLED" }.getOrDefault(false)
+                            val status = (e as? CloudHttpError)?.status ?: 503
+                            Log.w("MikaPlanV2", "task_id=$taskId fast_fail_upstream status=$status cancel_confirmed=$cancelConfirmed")
+                            val msg = if (cancelConfirmed) {
+                                "云端模型服务暂时不可用（$status），未在手机上执行操作，请稍后再试。"
+                            } else {
+                                "云端模型服务暂时不可用（$status），未在手机上执行操作；云端取消待确认，若稍后提示设备忙请点「结束云端残留任务」。"
+                            }
+                            throw PlanHalt("MODEL_UPSTREAM_UNAVAILABLE", msg)
+                        }
+                    } else {
+                        consecutiveUpstreamOutages = 0
+                    }
+                    recovery.backoff(e) { recoveringFor(e) }
                     resync = true
                     frame = null
                 }
@@ -1231,6 +1937,7 @@ internal class V2PlanEngine(
             }
             Log.i("MikaPlanV2", "task_id=$taskId step=$step action=$tool stage=$stage $reason unresolved=$issued")
             // Only reconcile the terminal state. Never resend any native operation.
+            if (e is CloudHttpError && e.status in setOf(400, 404)) lastFailureCode = "PROTOCOL_REJECTED"
             val result = withContext(NonCancellable) {
                 withTimeoutOrNull(4_000) {
                     runCatching {
@@ -1246,9 +1953,12 @@ internal class V2PlanEngine(
                 is PlanHalt -> e.userMessage
                 is CloudHttpError -> when {
                     e.code in setOf("DEVICE_BUSY", "DEVICE_NOT_ACTIVATED") -> cloudError(e.code)
-                    e.status == 401 -> "云端凭据已失效，请检查设备授权。"
+                    e.status == 401 -> credentialFailureMessage(e.code)
                     e.status == 429 -> "云端暂时限流，未重复操作。"
-                    e.status == 404 || e.status == 400 -> "未收到新版云端协议的有效回执，请核对服务版本。"
+                    e.status == 404 || e.status == 400 -> {
+                        val code = e.code.takeIf { Regex("[A-Z][A-Z0-9_]{1,63}").matches(it) } ?: "REQUEST_FAILED"
+                        "云端未接受第 " + step + " 步（" + e.status + " / " + code + "），已停止，未重复操作。"
+                    }
                     e.status == 409 -> "本次任务或页面已失效，未重复操作。"
                     e.status == 422 -> "云端动作与当前页面或应用清单不匹配（${e.code.ifBlank { "422" }}），已停止。"
                     else -> "云端返回 " + e.status + "，本机已停止，未重复执行。"
@@ -1300,18 +2010,59 @@ internal class V2PlanEngine(
             val fresh = a.targetRef.takeIf { it.isNotBlank() }?.let { ref ->
                 second.items.firstOrNull { it.ref == ref } ?: item
             }
-            val finishText = a.text.ifBlank { timeline.lastOrNull()?.thoughtSummary.orEmpty() }
+            val bound = apps.firstOrNull { it.pkg == second.pkg }
+            val launchOnly = bound != null && revision == 1 && subgoalTracker.size() == 1 &&
+                exactLaunchGoal(goal, bound.pkg, bound.label)
+            val sameSurface = frame.pkg == second.pkg && frame.boundDisplay == second.boundDisplay &&
+                !frame.obscured && !second.obscured
+            val launchConfirmed = launchOnly && sameSurface && second.nativeReady && !second.loadingIndicator &&
+                second.items.any { !it.editable && !it.protectedParent && it.text.isNotBlank() } &&
+                subgoalTracker.allVerified()
+            val finishText = if (launchConfirmed) "已打开应用（" + second.pkg + "）。" else a.text.ifBlank { timeline.lastOrNull()?.thoughtSummary.orEmpty() }
                 .replace(Regex("[\\r\\n\\t]+"), " ").trim().take(300)
-            val evidenceOk = if (fresh != null) {
-                !fresh.editable && (fresh.text.isNotBlank() || fresh.checked != null)
-            } else {
-                frame.region != null && finishText.isNotBlank()
+            val visualFinish = frame.region != null && !second.nativeReady
+            val verification = if (sameSurface && (visualFinish ||
+                    (subgoalTracker.size() > 1 && !subgoalTracker.allVerified())))
+                verificationFrame(second, frame) else second
+            val sameResult = sameSurface && verification.pkg == second.pkg &&
+                verification.boundDisplay == second.boundDisplay && !verification.obscured &&
+                verification.geometry?.fresh != false
+            val evidenceOk = if (launchOnly && second.nativeReady) launchConfirmed else sameResult &&
+                if (fresh != null) {
+                    !fresh.editable && (fresh.text.isNotBlank() || fresh.checked != null)
+                } else {
+                    frame.region != null && finishText.isNotBlank() &&
+                        verification.verificationLabels().any { it.isNotBlank() && PlanPrivacy.safeLabel(it) }
+                }
+            val finishDigest = pageContextDigest(verification, deliveredVisualDigests)
+            val finishLabels = verification.verificationLabels()
+            val terminalReceipt = subgoalTracker.verifyTerminal(
+                finishText = finishText,
+                visibleLabels = finishLabels,
+                landed = landed,
+                hasObservedEvidence = evidenceOk,
+                step = step,
+                pageDigest = finishDigest,
+            )
+            if (!landed || !evidenceOk || terminalReceipt == null || !PlanPrivacy.safeLabel(finishText)) {
+                Log.i("MikaPlanV2", "task_id=$taskId finish_check landed=$landed evidence=$evidenceOk " +
+                    "receipt=" + (terminalReceipt != null) + " safe=" + PlanPrivacy.safeLabel(finishText) +
+                    " same=$sameSurface launch=$launchConfirmed")
             }
-            planRequire(landed && evidenceOk &&
-                PlanPrivacy.safeLabel(finishText) &&
-                SystemClock.elapsedRealtime() < deadline, "EVIDENCE_MISSING",
-                "当前页面没有可复核的最终结果，未标记完成。")
+            planRequire(
+                landed && evidenceOk && terminalReceipt != null &&
+                    PlanPrivacy.safeLabel(finishText) &&
+                    SystemClock.elapsedRealtime() < deadline,
+                "EVIDENCE_MISSING",
+                if (terminalReceipt == null && subgoalTracker.size() > 1) {
+                    "尚有未核实的子目标（${subgoalTracker.missingSummary()}），未标记完成。"
+                } else {
+                    "当前页面没有可复核的最终结果，未标记完成。"
+                },
+            )
+            pendingSubgoalReceipt = terminalReceipt
             proof = finishText
+            persistLive(true)
             return second
         }
         if (a.type == "wait" || a.type == "observe") {
@@ -1342,9 +2093,6 @@ internal class V2PlanEngine(
         // P0-1 fix: for pure-vision coordinate gestures (target == null), reverse-lookup
         // the enclosing control box at (x, y) so S1/S2/S3 & write-reconciliation are NEVER bypassed.
         val resolvedTarget = target ?: PlanPrivacy.hitControlAt(frame.items, a.x, a.y)
-        AntiBanController.detectRiskControl(frame.items)?.let { hit ->
-            throw PlanHalt("STOP_PRIVATE_SURFACE", "检测到平台风控或人机验证（$hit），已自动暂停交由你处理。", "HELD")
-        }
         val isEffect = when (a.type) {
             "open_app" -> {
                 var entry = apps.singleOrNull { it.pkg == a.packageName }
@@ -1480,6 +2228,10 @@ internal class V2PlanEngine(
             else -> "正在返回上一页"
         })
         requireCurrent()
+        if (userHoldingMain(frame)) {
+            noChange = "NOT_ISSUED"
+            return screen.stable(repeatFrame = false)
+        }
         stage = "PREFLIGHT"
         beforeCall = PlanReceipt(a.id, "NO_CHANGE", "NOT_ISSUED", target?.resource.orEmpty())
         beforeFrame = frame
@@ -1593,6 +2345,7 @@ internal class V2PlanEngine(
                 }
             }
             ack = acknowledged
+            if (handed && frame.boundDisplay > 0) secondary.markActionEnd(frame.boundDisplay)
             stage = "POST_OBSERVATION"
             // Allow the IME and asynchronous result list to settle. Only observe, never
             // attempt another click or text operation while awaiting post-state evidence.
@@ -1628,7 +2381,7 @@ internal class V2PlanEngine(
                 backPastProtected(frame, from, detour, principal, excluded, deadline, boundRevision, boundStep)
                     ?: throw e
             }
-            val observed = if (frame.items.isEmpty() && !launching &&
+            val observed = if ((frame.items.isEmpty() || screen is MainReadScreen.Shell) && !launching &&
                 a.type in setOf("tap", "double_tap", "long_press", "swipe", "drag", "multi_touch", "scroll")
             ) {
                 screen.afterVisual(frame, nativeAfter)
@@ -1667,6 +2420,17 @@ internal class V2PlanEngine(
                 )
                 when (decision.wireResult) {
                     "APPLIED" -> {
+                        if (a.type == "tap" && frameChanged && acknowledged && !isEffect && resolvedTarget != null &&
+                            recovery.revision == 1 && recovery.note.isBlank()) {
+                            val origin = observedApps[frame.pkg]
+                            val digest = observedAppStructures[frame.pkg]
+                            val token = V2ExperienceStore.navigationToken(resolvedTarget)
+                            if (origin != null && digest != null && token != null && navigation == null)
+                                navigation = Navigation(origin, digest, orientations[frame.pkg].orEmpty(), token)
+                            ranked?.takeIf { it.first == frame.id && it.second == resolvedTarget.ref &&
+                                app.cloud.v2ExperienceStore.reuseCurrent(experienceTracker.sessionEpoch) }
+                                ?.let { experienceTracker.markApplied(it.third) }
+                        }
                         noChange = ""
                         uncertainReason = ""
                     }
@@ -1697,9 +2461,6 @@ internal class V2PlanEngine(
                 uncertainReason.isNotEmpty() -> uncertainReason
                 noChange.isNotEmpty() -> noChange
                 else -> "APPLIED"
-            }
-            AntiBanController.detectRiskControl(observed.items)?.let { hit ->
-                throw PlanHalt("STOP_PRIVATE_SURFACE", "检测到平台风控或人机验证（$hit），已自动暂停交由你处理。", "HELD")
             }
             lastIndependentActionDoneMs = SystemClock.elapsedRealtime()
             if (visualDelivery.isDelivery && noChange.isEmpty()) {

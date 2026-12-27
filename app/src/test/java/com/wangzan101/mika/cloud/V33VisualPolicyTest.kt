@@ -1,5 +1,7 @@
 package com.wangzan101.mika.cloud
 
+import com.wangzan101.mika.settings.SafetyPolicy
+import com.wangzan101.mika.settings.SafetyPreferences
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -23,9 +25,25 @@ class V33VisualPolicyTest {
         assertFalse(V33VisualPolicy.publicToken("Help / jane@example.test"))
     }
     @Test fun privacyChecksRejectSecretAndAccountCluesBeforeProjection() {
-        for(s in listOf("请输入短信验证码","Password login","mailbox@example.test","Bearer confidentialToken"))
-            assertTrue(s,V33VisualPolicy.privateText(s))
-        assertTrue(V33VisualPolicy.eligibleLabel("Help"))
-        assertFalse(V33VisualPolicy.eligibleLabel("password"))
+        val saved = SafetyPreferences.current()
+        try {
+            SafetyPreferences.overrideForTest(SafetyPolicy(allowS1 = false, allowS2 = false, allowS3 = false))
+            for(s in listOf("请输入短信验证码","Password login","mailbox@example.test","Bearer confidentialToken"))
+                assertTrue(s,V33VisualPolicy.privateText(s))
+            assertTrue(V33VisualPolicy.eligibleLabel("Help"))
+            assertFalse(V33VisualPolicy.eligibleLabel("password"))
+        } finally {
+            SafetyPreferences.overrideForTest(saved)
+        }
+    }
+
+    @Test fun defaultPolicyAcceptsGoalWordsAndOrdinaryLabels() {
+        assertTrue(SafetyPolicy().allowAllSensitive)
+        for (s in listOf("支付", "密码", "验证码", "password")) {
+            assertTrue(s, PlanPrivacy.validGoal(s))
+            assertTrue(s, V33VisualPolicy.eligibleLabel(s))
+        }
+        assertFalse(PlanPrivacy.validGoal(""))
+        assertFalse(V33VisualPolicy.eligibleLabel("a\nb"))
     }
 }

@@ -13,6 +13,7 @@ import android.view.Display
 import com.wangzan101.mika.cap.phone.a11y.PhoneOcr
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.a11y.awaitSystemCallback
+import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.core.screen.uistate.VisibleTextLine
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -207,8 +208,22 @@ internal object V33Visual {
                                 AntiBanController.isRiskControlPrompt(t) || PlanPrivacy.protected(t)
                             }
                             if (hardPrivate.isNotEmpty()) {
-                                val soft = hardPrivate.all { PlanPrivacy.surfaceClass(it.text.trim()) == "OTHER" }
-                                return@withContext Issued("STOP_PRIVATE_SURFACE", detail = if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                                val challenge = hardPrivate.any {
+                                    AntiBanController.isRiskControlPrompt(it.text.trim()) ||
+                                        GeneralExploreBoundary.isChallenge(it.text.trim())
+                                }
+                                val denseMenu = !PlanPrivacy.holdsSensitiveSurface(
+                                    challenge = challenge,
+                                    sensitive = true,
+                                    editable = false,
+                                    focused = false,
+                                    password = false,
+                                    visibleCount = recognized.size,
+                                )
+                                if (!denseMenu) {
+                                    val soft = hardPrivate.all { PlanPrivacy.surfaceClass(it.text.trim()) == "OTHER" }
+                                    return@withContext Issued("STOP_PRIVATE_SURFACE", detail = if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                                }
                             }
                         }
                         val refs=ArrayList<Line>()

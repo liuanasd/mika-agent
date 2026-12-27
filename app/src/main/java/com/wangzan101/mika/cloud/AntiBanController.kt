@@ -488,15 +488,15 @@ internal class AntiBanController(
 
         /**
          * Randomized human finger press duration in `[55..115]ms` (respecting optional floor
-         * such as `65ms` for games/landscape).
+         * or the route minimum when it exceeds the normal dwell range).
          */
         fun randomTapDwellMs(
             enabled: Boolean,
             minFloorMs: Long = TAP_DWELL_MIN_MS,
             rng: Random = Random.Default,
         ): Long {
-            val lo = max(TAP_DWELL_MIN_MS, minFloorMs).coerceAtMost(TAP_DWELL_MAX_MS)
-            if (!enabled) return lo
+            val lo = max(TAP_DWELL_MIN_MS, minFloorMs)
+            if (!enabled || lo >= TAP_DWELL_MAX_MS) return lo
             return rng.nextLong(lo, TAP_DWELL_MAX_MS + 1)
         }
 

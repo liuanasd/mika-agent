@@ -236,6 +236,9 @@ internal fun CanvasConversation(
                     }
                 }
             }
+            if (plan.activePreferenceNote.isNotBlank()) {
+                Text(plan.activePreferenceNote, color = Grey, fontSize = 12.sp, lineHeight = 17.sp)
+            }
         }
         if (replay) {
             item {

@@ -133,4 +133,7 @@ internal suspend fun planV2Exchange(
     // A cut stream is not permission to replay the POST. Only the original
     // status-based recovery protocol may authorize a fresh observation.
     throw EOFException("PLAN_STREAM_INCOMPLETE")
+}.also { reply ->
+    // The body has been consumed. Discard idle V2 sockets after an HTTP error.
+    if (reply.status !in 200..299) http.connectionPool.evictAll()
 }

@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.DevPrivacyFence
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
 import com.wangzan101.mika.cloud.V33DevPerception.Root
 import com.wangzan101.mika.cloud.V33SystemOverlap.BarRole
 import com.wangzan101.mika.cloud.V33SystemOverlap.Edge
@@ -53,6 +54,11 @@ internal enum class CaptureDetail {
 /** Metadata only. Never traverses other applications or stores the text of a private node. */
 @Suppress("DEPRECATION")
 internal object V33VisualWindow {
+    // A full landscape window captured directly has no system bars to subtract.
+    // Window/root clipping, explicit crops and overlay masks still apply.
+    fun insetWindow(sdk: Int, width: Int, height: Int, full: Boolean) =
+        sdk < 34 || !full || width <= height
+
     class Refusal(val code:String, val detail:CaptureDetail?=null) : Exception(code)
     class PublicControl(val label:String,val rect:Rect)
     data class LayerProof(val id:Int, val appLayer:Int, val layer:Int, val bounds:Rect, val decision:Decision,
@@ -341,7 +347,8 @@ internal object V33VisualWindow {
                 if (win.isEmpty) uncertain(CaptureDetail.EMPTY_APP_BOUNDS)
                 if (!area.intersect(display)) uncertain(CaptureDetail.APP_OFF_DISPLAY)
                 val withInsets = Rect(area)
-                if (withInsets.intersect(interior) && V33VisualPolicy.size(withInsets.width(), withInsets.height()) != null) {
+                if (insetWindow(Build.VERSION.SDK_INT, display.width(), display.height(), win == display) &&
+                    withInsets.intersect(interior) && V33VisualPolicy.size(withInsets.width(), withInsets.height()) != null) {
                     area.set(withInsets)
                 }
                 if (!rootBox.isEmpty) {
@@ -410,6 +417,9 @@ internal object V33VisualWindow {
                 val controls=ArrayList<PublicControl>()
                 var publicAnchor=false
                 var nodes=0
+                var visibleLabels=0
+                var deferredSensitive=false
+                var deferredSoft=true
                 var stamp=1
                 fun visit(n:AccessibilityNodeInfo,depth:Int) {
                     if(++nodes>900 || depth>48) return
@@ -426,9 +436,6 @@ internal object V33VisualWindow {
                     }
                     val safety = SafetyPreferences.current()
                     val labels=listOfNotNull(n.text,n.contentDescription,n.hintText,n.paneTitle)
-                    if (labels.any { AntiBanController.isRiskControlPrompt(it.toString().trim()) }) {
-                        refuse("STOP_PRIVATE_SURFACE")
-                    }
                     if (!safety.allowAllSensitive) {
                         if(!safety.allowS1 && (n.isPassword || fieldPassword || Build.VERSION.SDK_INT>=34 && n.isAccessibilityDataSensitive))
                             refuse("PROTECTED_SCREEN")
@@ -438,15 +445,29 @@ internal object V33VisualWindow {
                         }
                         val privateLabels = labels.filter { PlanPrivacy.protected(it.toString().trim()) }
                         if(privateLabels.isNotEmpty()) {
+                            val challenge = privateLabels.any { GeneralExploreBoundary.isChallenge(it.toString().trim()) }
                             val soft = privateLabels.all { PlanPrivacy.surfaceClass(it.toString().trim()) == "OTHER" }
-                            refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                            if (PlanPrivacy.holdsSensitiveSurface(
+                                    challenge = challenge,
+                                    sensitive = true,
+                                    editable = n.isEditable,
+                                    focused = n.isFocused,
+                                    password = n.isPassword || fieldPassword,
+                                    visibleCount = Int.MAX_VALUE,
+                                )
+                            ) {
+                                refuse("STOP_PRIVATE_SURFACE", if (soft) CaptureDetail.PRIVATE_SOFT else null)
+                            }
+                            deferredSensitive = true
+                            if (!soft) deferredSoft = false
                         }
                     }
+                    if (n.isVisibleToUser && labels.any { it.toString().isNotBlank() }) visibleLabels++
                     if(labels.any { V33VisualPolicy.publicToken(it.toString().trim()) }) publicAnchor=true
                     val rect=Rect().also(n::getBoundsInScreen)
                     stamp=31*stamp+role.hashCode(); stamp=31*stamp+rect.hashCode(); stamp=31*stamp+id.hashCode()
                     for(label in labels) stamp=31*stamp+label.toString().hashCode()
-                    if(!safety.allowS1 && (n.isPassword || fieldPassword)) {
+                    if(n.isPassword || fieldPassword) {
                         val mask=Rect(rect)
                         if(mask.intersect(area)) masks.add(mask)
                     } else if(rect.width()>0 && rect.height()>0 && area.contains(rect) &&
@@ -466,6 +487,17 @@ internal object V33VisualWindow {
                     }
                 }
                 visit(root,0)
+                if (deferredSensitive && PlanPrivacy.holdsSensitiveSurface(
+                        challenge = false,
+                        sensitive = true,
+                        editable = false,
+                        focused = false,
+                        password = false,
+                        visibleCount = visibleLabels,
+                    )
+                ) {
+                    refuse("STOP_PRIVATE_SURFACE", if (deferredSoft) CaptureDetail.PRIVATE_SOFT else null)
+                }
                 if(epoch()!=startEpoch) changed(CaptureDetail.DISPLAY_EPOCH_CHANGED)
                 if(app.cloud.screenIdentity() !== identity) changed(CaptureDetail.IDENTITY_CHANGED)
                 if(service.cloudConnection!==connection) changed(CaptureDetail.CONNECTION_CHANGED)

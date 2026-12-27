@@ -184,6 +184,22 @@ class ShellService(
 
     override fun releaseDisplay(displayId: Int) {
         awake.stop(displayId)
+        // Public islands otherwise promote the last activity to display 0 on removal.
+        // Preserve existing tasks. A deliberate main-screen handoff has already moved
+        // its task, so it is no longer in this display's list.
+        if (isIslandDisplay(displayId)) runCatching {
+            synchronized(launchLock) {
+                for (row in tasksOn(displayId)) {
+                    val taskId = TASK_INFO.getField("taskId").getInt(row)
+                    if (userOfTask(taskId) != myUser || displayOfTask(taskId) != displayId) continue
+                    if (keepBehind(row) == Behind.HIDDEN) {
+                        val token = TASK_INFO.getField("token").get(row) ?: continue
+                        if (!transact { wctCall(it, "setHidden", token, false) })
+                            Log.w(TAG, "Island task visibility could not be restored")
+                    }
+                }
+            }
+        }.onFailure { Log.w(TAG, "Island background placement unavailable", it) }
         // 锁里只摘下来,关监听(binder)和放屏在锁外做
         val (vd, watch, remainingIds) = synchronized(displays) {
             val removed = displays.remove(displayId)

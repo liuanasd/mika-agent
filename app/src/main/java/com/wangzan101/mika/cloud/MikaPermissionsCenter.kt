@@ -99,6 +99,7 @@ internal fun MikaPermissionsCenter(
 ) {
     val ready = rememberMikaPermissionReadiness(app)
     val experience by app.cloud.experienceSetting.collectAsState()
+    val expControl by app.cloud.experienceControlState.collectAsState()
     val safety by SafetyPreferences.state.collectAsState()
     val consentScope = app.cloud.consentScope
     val flags = remember(app) { FeatureFlags.get(app) }
@@ -142,7 +143,8 @@ internal fun MikaPermissionsCenter(
                 "guide" -> "权限引导"
                 "checks" -> "通用权限自检"
                 "island" -> "自适应灵动岛"
-                "safety" -> "安全底线"
+                "experiences" -> "已保存经验"
+                "habits" -> "个人习惯"
                 "stop" -> "停止未恢复的任务"
                 "about" -> "关于 Mika"
                 else -> "权限与设置"
@@ -225,41 +227,6 @@ internal fun MikaPermissionsCenter(
                         }
                     }
                 }
-                "safety" -> {
-                    Text(
-                        "以下三项敏感操作权限默认全部关闭（严格保护）。由你按需自行开启；当 S1 / S2 / S3 全部开启后，端云将允许一切常规及敏感界面操作持续执行（人机滑块验证仍暂停交由你处理），但云端训练始终自动智能分离并剔除所有隐私与敏感数据，仅使用剩余非隐私结构数据进行智能训练与反哺。",
-                        color = Muted,
-                        fontSize = 13.sp,
-                    )
-                    SettingsGroup {
-                        SettingSwitch(
-                            title = "S1 · 允许账号登录与验证类操作",
-                            detail = if (safety.allowS1)
-                                "已开启：本机任务遇登录/验证类界面不自动中断（仍不上传明文凭据）。"
-                            else
-                                "默认关闭：遇密码、验证码、生物识别或登录验证页立即暂停交由你处理。",
-                            checked = safety.allowS1,
-                        ) { SafetyPreferences.setAllowS1(app, it) }
-                        DividerLine()
-                        SettingSwitch(
-                            title = "S2 · 允许支付与资金类操作",
-                            detail = if (safety.allowS2)
-                                "已开启：本机任务遇支付、转账或下单界面不再自动拦截，请谨慎使用。"
-                            else
-                                "默认关闭：禁止自动执行支付、转账、充值或资产下单，遇此类界面立即暂停。",
-                            checked = safety.allowS2,
-                        ) { SafetyPreferences.setAllowS2(app, it) }
-                        DividerLine()
-                        SettingSwitch(
-                            title = "S3 · 允许放宽默认风险禁令",
-                            detail = if (safety.allowS3)
-                                "已开启：放宽默认保守风险拦截（你在本次指令里写明的“不要/禁止”仍优先遵守）。"
-                            else
-                                "默认关闭：严格拦截与禁令冲突或高风险外发/破坏性操作。",
-                            checked = safety.allowS3,
-                        ) { SafetyPreferences.setAllowS3(app, it) }
-                    }
-                }
                 "stop" -> {
                     Text("仅停止当前设备上仍处于等待接管的旧任务，不会重试已执行步骤。", color = Muted)
                     OutlinedTextField(value = stopInput, onValueChange = { stopInput = it.take(37); stopNotice = "" },
@@ -269,6 +236,69 @@ internal fun MikaPermissionsCenter(
                     Button(onClick = { stopConfirm = true },
                         enabled = !stopping && Regex("task_[0-9a-f]{32}").matches(stopInput.trim())) { Text("核对并停止") }
                     if (stopNotice.isNotBlank()) Text(stopNotice, color = Ink)
+                }
+                "experiences" -> {
+                    var entries by remember { mutableStateOf(app.cloud.v2ExperienceStore.listAll()) }
+                    Text("仅保存脱敏路径与失败复盘，不含密码、验证码、身份证、支付信息或固定屏幕坐标。", color = Muted, fontSize = 13.sp)
+                    SettingsGroup {
+                        if (entries.isEmpty()) {
+                            SettingsText("暂无已保存经验", "完成低敏任务后会自动在本机加密沉淀。")
+                        } else {
+                            entries.forEachIndexed { idx, item ->
+                                if (idx > 0) DividerLine()
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        val kindText = if (item.kind == ExperienceKind.SUCCESS_ROUTE) "成功经验" else "失败复盘"
+                                        val statusText = if (item.disabled) "（已自动停用）" else ""
+                                        Text("${item.packageName} · $kindText$statusText", color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                                        Text("v${item.appVersion} · 成功 ${item.successCount} / 失败 ${item.failureCount}" +
+                                            if (item.failureReason.isNotBlank()) " · ${item.failureReason}" else "",
+                                            color = Muted, fontSize = 11.sp)
+                                    }
+                                    TextButton(onClick = {
+                                        app.cloud.v2ExperienceStore.revoke(item.id)
+                                        entries = app.cloud.v2ExperienceStore.listAll()
+                                    }) { Text("撤销", color = Blue) }
+                                }
+                            }
+                            DividerLine()
+                            TextButton(onClick = {
+                                app.cloud.v2ExperienceStore.clearAll()
+                                entries = emptyList()
+                            }, modifier = Modifier.padding(horizontal = 8.dp)) { Text("全部清除", color = Blue) }
+                        }
+                    }
+                }
+                "habits" -> {
+                    var habits by remember { mutableStateOf(V2HabitBridge.loadCoreHabits(app)) }
+                    Text("仅展示已确认生效的核心个人习惯（显式指令 / 置顶 / 多次确认）；单次偶发操作不会直接生效。当前任务要求始终优先于历史习惯。",
+                        color = Muted, fontSize = 13.sp)
+                    SettingsGroup {
+                        if (habits.isEmpty()) {
+                            SettingsText("暂无生效习惯", "可继续在对话或记忆设置中维护。")
+                        } else {
+                            habits.forEachIndexed { idx, item ->
+                                if (idx > 0) DividerLine()
+                                Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(item.category.displayName, color = Muted, fontSize = 11.sp)
+                                        Text(item.content, color = Ink, fontSize = 13.sp)
+                                    }
+                                    TextButton(onClick = {
+                                        runCatching { app.memory.portraitStore().deleteEntry(item.id) }
+                                        habits = V2HabitBridge.loadCoreHabits(app)
+                                    }) { Text("删除", color = Blue) }
+                                }
+                            }
+                            DividerLine()
+                            TextButton(onClick = {
+                                runCatching { app.memory.portraitStore().clearAll() }
+                                habits = V2HabitBridge.loadCoreHabits(app)
+                            }, modifier = Modifier.padding(horizontal = 8.dp)) { Text("清空习惯", color = Blue) }
+                        }
+                    }
                 }
                 "about" -> SettingsGroup { SettingsText("Mika", version) }
                 else -> {
@@ -294,12 +324,28 @@ internal fun MikaPermissionsCenter(
                             choice?.let { state -> app.cloud.setExperience(state.scope, it) }
                         }
                         DividerLine()
-                        SettingsRow(MikaIcons.Shield, "安全底线（S1 / S2 / S3）", safety.allowedSummary()) { page = "safety" }
+                        SettingSwitch(
+                            "经验学习（本机脱敏沉淀）",
+                            if (expControl.learningEnabled) "默认开启。任务结束后在本机加密记录脱敏成功路径与失败复盘，可随时关闭。"
+                            else "已关闭。不再向本机经验库写入新记录，不影响任务执行。",
+                            expControl.learningEnabled,
+                        ) { app.cloud.setLearningEnabled(it) }
                         DividerLine()
                         SettingSwitch(
-                            title = "防封保护（云端动态拟人节奏）",
+                            "经验复用（本机安全召回）",
+                            if (expControl.reuseEnabled) "默认开启。仅在同应用同签名且无敏感冲突时参考历史经验，版本变更会重新核验。"
+                            else "已关闭。本次及后续任务不使用本机或云端历史经验提速。",
+                            expControl.reuseEnabled,
+                        ) { app.cloud.setReuseEnabled(it) }
+                        DividerLine()
+                        SettingsRow(MikaIcons.Doc, "已保存经验（查看与撤销）", "查看、单独撤销或全部清除") { page = "experiences" }
+                        DividerLine()
+                        SettingsRow(MikaIcons.Doc, "个人习惯（当前生效偏好）", "查看当前生效的核心习惯并管理") { page = "habits" }
+                        DividerLine()
+                        SettingSwitch(
+                            title = "操作节奏",
                             detail = if (safety.antiBanEnabled)
-                                "已开启：拟人随机阅读停留、拇指弧线变速滑动、同岗位去重与云端热调冷却；遇登录页/滑块验证自动暂停。"
+                                "已开启阅读停留、滑动节奏和连续操作冷却。"
                             else
                                 "已关闭：按常规速度连续执行，高频投递平台可能触发风控限流。",
                             checked = safety.antiBanEnabled,

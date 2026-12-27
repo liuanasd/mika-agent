@@ -10,6 +10,60 @@ import org.junit.Test
 
 class ExecutionAccuracyStage1Test {
 
+    @Test fun settingsHomepageMenuNamesAreNotCredentialHolds() {
+        val menu = com.wangzan101.mika.cloud.PlanPrivacy
+        assertFalse(menu.protected("指纹、面部与密码"))
+        assertFalse(menu.protected("钱包与支付"))
+        assertFalse(menu.holdsSensitiveSurface(
+            challenge = false, sensitive = true, editable = false, focused = false,
+            password = false, visibleCount = 16,
+        ))
+        assertTrue(menu.holdsSensitiveSurface(
+            challenge = false, sensitive = true, editable = true, focused = false,
+            password = false, visibleCount = 16,
+        ))
+        assertTrue(menu.holdsSensitiveSurface(
+            challenge = false, sensitive = true, editable = false, focused = false,
+            password = true, visibleCount = 16,
+        ))
+        assertTrue(menu.holdsSensitiveSurface(
+            challenge = false, sensitive = true, editable = false, focused = false,
+            password = false, visibleCount = 4,
+        ))
+        assertTrue(menu.holdsSensitiveSurface(
+            challenge = true, sensitive = true, editable = false, focused = false,
+            password = false, visibleCount = 16,
+        ))
+    }
+
+    @Test fun oemLaunchInterceptIsPendingRatherThanProtected() {
+        assertTrue(com.wangzan101.mika.cloud.V2PlanScreen.isLaunchInterceptPackage("com.android.packageinstaller"))
+        assertTrue(com.wangzan101.mika.cloud.V2PlanScreen.isLaunchInterceptPackage("com.google.android.packageinstaller"))
+        assertFalse(com.wangzan101.mika.cloud.V2PlanScreen.isLaunchInterceptPackage("com.android.settings"))
+        assertFalse(com.wangzan101.mika.cloud.V2PlanScreen.isLaunchInterceptPackage("com.android.permissioncontroller"))
+    }
+
+    @Test fun finishReceiptReusesIssuedL2Observation() {
+        val issued = PlanFrame(
+            "com.android.settings", "1", "frame", 1, 1, emptyList(),
+            region = android.graphics.Rect(0, 0, 100, 100),
+        )
+        val native = PlanFrame("com.android.settings", "1", "frame", 1, 1, emptyList())
+        assertTrue(V2PlanEngine.reuseFinishReceipt("proof", issued, "com.android.settings"))
+        assertFalse(V2PlanEngine.reuseFinishReceipt("", issued, "com.android.settings"))
+        assertFalse(V2PlanEngine.reuseFinishReceipt("proof", issued, "com.wangzan101.mika"))
+        assertFalse(V2PlanEngine.reuseFinishReceipt("proof", native, "com.android.settings"))
+    }
+
+    @Test fun localSessionFenceIsNotReportedAsCloudCredentialLoss() {
+        assertTrue(V2PlanEngine.localSessionChanged(com.wangzan101.mika.core.cloud.CloudHttpError(401, "DEVICE_IDENTITY_CHANGED")))
+        assertFalse(V2PlanEngine.localSessionChanged(com.wangzan101.mika.core.cloud.CloudHttpError(401, "AUTHENTICATION_REQUIRED")))
+        assertEquals("手机执行连接已变化，请重新开始这次任务。",
+            V2PlanEngine.credentialFailureMessage("DEVICE_IDENTITY_CHANGED"))
+        assertEquals("云端凭据已失效，请检查设备授权。",
+            V2PlanEngine.credentialFailureMessage("AUTHENTICATION_REQUIRED"))
+    }
+
     @Test
     fun stage1SixStateReceiptMatrixNeverMarksUnchangedTapAsApplied() {
         // 1. OS accepted touch, screen did NOT change, non-write (e.g. CF Mail icon tap missed):

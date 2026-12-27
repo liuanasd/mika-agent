@@ -20,6 +20,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
@@ -36,8 +38,14 @@ class V2StopReceiver : BroadcastReceiver() {
 
 internal class V2PlanController(private val app: MikaApp, private val coord: SharedInputCoordinator) {
     private val journal = PlanJournal(app)
+    private val liveIdentity = V2LiveIdentity(app)
     private val mutable = MutableStateFlow<PlanStatus?>(null)
     val progress = mutable.asStateFlow()
+    private val recoverable = MutableStateFlow<V2LiveRecord?>(null)
+    val recoverableTask = recoverable.asStateFlow()
+    private val recoverableOfflineState = MutableStateFlow(false)
+    val recoverableOffline = recoverableOfflineState.asStateFlow()
+    private val reconcileMutex = Mutex()
     private val modePrefs = app.getSharedPreferences("mika_input", Context.MODE_PRIVATE)
     val selection get() = coord.selection
     private val modeLock = Any()
@@ -58,22 +66,38 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         archive.bind(scope) { scope == app.cloud.consentScope }
         conversations.bind(scope) { scope == app.cloud.consentScope }
     }
-    private class Session(val scope: String, val goal: String, val folder: SafFolderTree?, val conversationId: String) {
-        val id = "task_" + newPlanId()
-        val started = System.currentTimeMillis()
+    private class Session(
+        val scope: String,
+        val goal: String,
+        val folder: SafFolderTree?,
+        val conversationId: String,
+        val auditBridge: V2RunAuditBridge,
+        existingTaskId: String? = null,
+        existingStartedAt: Long? = null,
+        initialTranscript: String? = null,
+        initialResuming: Boolean = false,
+        initialAttempted: Boolean = false,
+        val resumedFromRunId: String = "",
+    ) {
+        val id = existingTaskId?.takeIf { Regex("^task_[0-9a-f]{32}$").matches(it) } ?: ("task_" + newPlanId())
+        val started = existingStartedAt?.takeIf { it > 0L } ?: System.currentTimeMillis()
         val stopped = AtomicBoolean()
         @Volatile var paused = false
         @Volatile var nextNote: String? = null
         @Volatile var engine: V2PlanEngine? = null
         @Volatile var pendingDisplayTarget: String? = null
         var note = ""
-        var transcript = goal
+        var transcript = initialTranscript?.ifBlank { goal } ?: goal
         var displayTurns = emptyList<PlanTurnBoundary>()
-        var resuming = false
+        var resuming = initialResuming
         @Volatile var retired = false
         @Volatile var job: Job? = null
-        var attempted = false
+        val displayChanging = AtomicBoolean()
+        @Volatile var targetExited = false
+        var attempted = initialAttempted
+        var emptyPlanRetries = 0
         var folderWindow: FolderEditWindow? = null
+        var localRunId: String = ""
         fun project(state: PlanStatus) = state.copy(
             goal = CloudDisplay.text(transcript, ""),
             startedAt = started,
@@ -91,7 +115,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
     fun queueNext(id: String, text: String): Boolean {
         val goal = text.trim()
         val run = active.get()?.takeIf { it.id == id } ?: return false
-        if (run.folder != null || !coord.selection.value.mode.permitsDevice || !CloudApi.validIntent(goal) || !PlanPrivacy.validGoal(goal)) return false
+        if (run.folder != null || !coord.selection.value.mode.permitsDevice || !CloudApi.validIntent(goal)) return false
         synchronized(run) {
             val current = mutable.value?.takeIf { it.taskId == id } ?: return false
             if ((!current.running && current.state != "PAUSED") || current.unresolved || !current.resumeAllowed ||
@@ -107,19 +131,24 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         val owner = app.cloud.consentScope ?: return false
         if (busy || app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
             !next.request(owner, explicit = true)) return false
-        if (app.capsule.showIdleHome()) return true
-        next.clear()
-        return false
+        val goal = next.take(owner) ?: return false
+        app.appScope.launch {
+            val error = app.cloud.submitDevicePlan(goal, coord.selection.value)
+            if (error != null) next.voice(owner, goal)
+        }
+        return true
     }
 
     fun startFromIsland(text: String): Boolean {
         val goal = text.trim()
         val owner = app.cloud.consentScope ?: return false
         if (busy || app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
-            !CloudApi.validIntent(goal) || !PlanPrivacy.validGoal(goal) || !next.voice(owner, goal)) return false
-        if (!app.capsule.showIdleHome()) { next.clear(); return false }
-        app.appScope.launch { delay(30_000); next.expire() }
-        return true
+            !CloudApi.validIntent(goal)) return false
+        val selected = coord.selection.value
+        app.appScope.launch {
+            app.cloud.submitDevicePlan(goal, selected)
+        }
+        return owner.isNotEmpty()
     }
 
     fun takeIslandTaskOnDashboard(scope: String): String? {
@@ -129,8 +158,163 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
     }
 
     private fun show(run: Session, state: PlanStatus) = synchronized(run) {
-        if (active.get() === run && !run.stopped.get() && !run.paused && !run.retired)
-            mutable.value = run.project(state)
+        if (active.get() === run && !run.stopped.get() && !run.paused && !run.retired) {
+            val visible = if (DisplayRecovery.canReplan(state, run.engine?.currentHoldReason().orEmpty()))
+                state.copy(state = "RUNNING", stageLabel = "核对进度", message = "云端未给出下一步，正在核对进度。", thoughtSummary = "")
+            else state
+            mutable.value = run.project(visible)
+        }
+    }
+
+    /** Reconcile persisted live task identity against cloud checkpoint after process restart.
+     * Single-flight guarded so repeated app opens never trigger duplicate tasks or resumptions. */
+    suspend fun reconcileRecoverableTask(
+        scope: String,
+        api: CloudApi,
+        stopFenced: (String) -> Boolean,
+    ): V2LiveRecord? = reconcileMutex.withLock {
+        if (busy) return@withLock null
+        val saved = withContext(Dispatchers.IO) { liveIdentity.read(scope) } ?: run {
+            recoverable.value = null
+            return@withLock null
+        }
+        val locallyStopped = runCatching { stopFenced(saved.taskId) }.getOrDefault(false)
+        val journalUnresolved = runCatching { journal.unresolved(scope, saved.taskId) }.getOrDefault(true)
+        var cloudOffline = false
+        val cloudSnapshot = if (!locallyStopped) {
+            try {
+                val raw = withTimeoutOrNull(5_000L) { api.planStatusV2(saved.taskId) }
+                if (raw == null) {
+                    cloudOffline = true
+                    null
+                } else {
+                    val state = planState(raw, saved.taskId)
+                    val step = (raw["step"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 0
+                    val cp = (raw["checkpoint_id"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                    val rev = (raw["goal_revision_id"] as? kotlinx.serialization.json.JsonPrimitive)?.content?.toIntOrNull() ?: 1
+                    val mode = (raw["checkpoint_mode"] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+                    V2RecoveryReconciler.CloudSnapshot(saved.taskId, state, step, cp, rev, mode)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (error: com.wangzan101.mika.core.cloud.CloudHttpError) {
+                if (error.status == 404 && error.code == "TASK_NOT_FOUND") {
+                    V2RecoveryReconciler.CloudSnapshot(saved.taskId, "NOT_FOUND")
+                } else {
+                    cloudOffline = true
+                    null
+                }
+            } catch (_: Exception) {
+                cloudOffline = true
+                null
+            }
+        } else null
+        val outcome = V2RecoveryReconciler.reconcile(
+            saved = saved,
+            expectedScope = scope,
+            locallyStopped = locallyStopped,
+            journalUnresolved = journalUnresolved,
+            cloud = cloudSnapshot,
+            cloudOffline = cloudOffline,
+            currentAppVersion = BuildConfig.VERSION_CODE,
+            alreadyActiveTaskId = active.get()?.id,
+        )
+        when (outcome.decision) {
+            V2RecoveryReconciler.Decision.CLEAR_TERMINAL,
+            V2RecoveryReconciler.Decision.CLEAR_CANCELLED_STOP_FENCE,
+            V2RecoveryReconciler.Decision.CLEAR_CORRUPTED,
+            V2RecoveryReconciler.Decision.ACCOUNT_MISMATCH -> {
+                liveIdentity.clear(scope)
+                recoverable.value = null
+                recoverableOfflineState.value = false
+                null
+            }
+            V2RecoveryReconciler.Decision.HOLD_UNCERTAIN_ACTION,
+            V2RecoveryReconciler.Decision.RESUME_READY -> {
+                val merged = outcome.mergedRecord
+                if (merged != null) {
+                    withContext(Dispatchers.IO) { liveIdentity.write(merged) }
+                }
+                recoverableOfflineState.value = false
+                recoverable.value = merged
+                merged
+            }
+            V2RecoveryReconciler.Decision.WAIT_OFFLINE -> {
+                recoverableOfflineState.value = true
+                recoverable.value = outcome.mergedRecord
+                outcome.mergedRecord
+            }
+            V2RecoveryReconciler.Decision.NONE -> {
+                recoverableOfflineState.value = false
+                recoverable.value = outcome.mergedRecord
+                outcome.mergedRecord
+            }
+        }
+    }
+
+    /** Resume a previously interrupted task using its ORIGINAL `task_id` and cloud checkpoint.
+     * Never creates a duplicate task or replays an uncertain write action. */
+    suspend fun resumeRecoveredTask(
+        scope: String,
+        source: ScreenAccessibility?,
+        api: CloudApi,
+        ticket: String,
+        selected: InputSelection,
+        stopFenced: (String) -> Boolean,
+        bindingCurrent: () -> Boolean,
+    ): String? {
+        val saved = recoverable.value?.takeIf { it.scope == scope } ?: return "TASK_CHANGED"
+        if (recoverableOfflineState.value) return "DEVICE_NOT_READY"
+        if (stopFenced(saved.taskId)) {
+            liveIdentity.clear(scope)
+            recoverable.value = null
+            recoverableOfflineState.value = false
+            return "TASK_FENCED"
+        }
+        if (saved.uncertainEffect || runCatching { journal.unresolved(scope, saved.taskId) }.getOrDefault(true)) {
+            return "UNCERTAIN_ACTION"
+        }
+        val convId = saved.conversationId.ifBlank {
+            withContext(Dispatchers.IO) {
+                conversations.ensureActive(scope) { scope == app.cloud.consentScope }.conversationId
+            }
+        }
+        val run = Session(
+            scope = scope,
+            goal = saved.goal,
+            folder = null,
+            conversationId = convId,
+            auditBridge = V2RunAuditBridge(app),
+            existingTaskId = saved.taskId,
+            existingStartedAt = saved.startedAt,
+            initialTranscript = saved.goal,
+            initialResuming = true,
+            initialAttempted = saved.attempted,
+            resumedFromRunId = saved.localRunId,
+        )
+        synchronized(modeLock) {
+            if (!selected.canStart(coord.selection.value)) return "TASK_CHANGED"
+            if (!active.compareAndSet(null, run)) return "DEVICE_BUSY"
+        }
+        recoverable.value = null
+        recoverableOfflineState.value = false
+        next.clear()
+        val localRunId = run.auditBridge.open(saved.goal, run.id)
+        run.localRunId = localRunId
+        android.util.Log.i("MikaPlanV2", "resume task_id=${run.id} local_run_id=$localRunId resumed_from_run_id=${saved.localRunId} step=${saved.acceptedStep}")
+        launchSessionLoop(run, source, api, ticket, bindingCurrent)
+        return null
+    }
+
+    suspend fun discardRecoveredTask(scope: String, api: CloudApi, latchStop: (String) -> Unit) {
+        val saved = recoverable.value?.takeIf { it.scope == scope } ?: liveIdentity.read(scope) ?: return
+        latchStop(saved.taskId)
+        withTimeoutOrNull(5_000L) {
+            runCatching { api.cancelPlanV2(saved.taskId) }
+        }
+        liveIdentity.clear(scope)
+        recoverable.value = null
+        recoverableOfflineState.value = false
     }
 
     /** One device lease, one task and one engine across all revisions. The user's
@@ -141,16 +325,45 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         val convId = withContext(Dispatchers.IO) {
             conversations.ensureActive(scope) { scope == app.cloud.consentScope }.conversationId
         }
-        val run = Session(scope, goal, folder, convId)
+        val run = Session(scope, goal, folder, convId, V2RunAuditBridge(app))
         synchronized(modeLock) {
             if (!selected.canStart(coord.selection.value)) return "TASK_CHANGED"
             if (!active.compareAndSet(null, run)) return "DEVICE_BUSY"
         }
+        recoverable.value = null
+        recoverableOfflineState.value = false
         next.clear()
+        val localRunId = run.auditBridge.open(goal, run.id)
+        run.localRunId = localRunId
+        android.util.Log.i("MikaPlanV2", "task_id=${run.id} local_run_id=$localRunId")
+        liveIdentity.write(V2LiveRecord(
+            scope = scope,
+            taskId = run.id,
+            goal = goal,
+            conversationId = convId,
+            attempted = false,
+            startedAt = run.started,
+            subgoals = V2Subgoals.split(goal),
+            localRunId = localRunId,
+            subgoalItems = V2SubgoalTracker.fromGoal(goal).snapshot(),
+            updatedAtMs = System.currentTimeMillis(),
+        ))
+        launchSessionLoop(run, source, api, ticket, bindingCurrent)
+        return null
+    }
+
+    private fun launchSessionLoop(
+        run: Session,
+        source: ScreenAccessibility?,
+        api: CloudApi,
+        ticket: String,
+        bindingCurrent: () -> Boolean,
+    ) {
+        val scope = run.scope
         app.appScope.launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
             var lease: AutoCloseable? = null
             try {
-                show(run, PlanStatus(run.id, scope, 0, "RUNNING", "正在确认本次目标应用", stageLabel = "理解目标"))
+                show(run, PlanStatus(run.id, scope, 0, "RUNNING", if (run.resuming) "正在核对上次进度与当前页面" else "正在确认本次目标应用", stageLabel = if (run.resuming) "恢复任务" else "理解目标"))
                 V2PlanService.attach(app, run.id)
                 lease = GuardedMainDisplay.acquire()
                 do {
@@ -167,6 +380,10 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
                 active.compareAndSet(run, null)
                 TaskService.releaseStartReservation(ticket)
                 val ended = mutable.value?.takeIf { it.taskId == run.id }
+                run.auditBridge.finish(
+                    ended ?: PlanStatus(run.id, scope, 0, "CANCELLED", "任务已结束"),
+                    run.engine?.currentTargetPackage()?.ifBlank { null },
+                )
                 val verified = ended?.verifiedOutcome == true &&
                     !run.stopped.get() && !run.retired && run.scope == app.cloud.consentScope &&
                     runCatching(bindingCurrent).getOrDefault(false)
@@ -185,7 +402,6 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
                 app.appScope.launch(Dispatchers.IO) { runCatching { app.cloud.refresh() } }
             }
         }
-        return null
     }
 
     private suspend fun executeOne(run: Session, source: ScreenAccessibility?, api: CloudApi,
@@ -197,6 +413,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             run.engine?.let { existing ->
                 val note = run.note
                 run.note = ""
+                V2PlanService.attach(app, run.id)
                 return@async existing.execute(note, resuming = true)
             }
             run.folder?.let { tree ->
@@ -266,13 +483,54 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
                     else status("FAILED", "未能核实本机目录授权、设备状态或云端支持，未自动重试。")
                 }
             }
-            val apps = PlanApplications.resolve(app, run.goal)
+            val apps = PlanApplications.resolve(app, V2Subgoals.currentWish(run.goal))
             planRequire(apps.isNotEmpty(), "APP_UNAVAILABLE", "没有找到可核验的应用入口。")
             planRequire(valid(), "TASK_CHANGED", "设备或任务已变化。")
             planRequire(valid() && !app.appAccess.sensitiveUi, "TASK_CHANGED", "任务权限或设备状态有变化。")
             val runner = V2PlanEngine(app, source, run.scope, run.id, run.goal, apps, api,
-                journal, ::valid) { show(run, it) }
+                journal, ::valid, ::bound, persistLive = { attempted ->
+                    run.attempted = run.attempted || attempted
+                    val engine = run.engine
+                    val currentGoal = run.transcript.ifBlank { run.goal }
+                    liveIdentity.write(V2LiveRecord(
+                        scope = run.scope,
+                        taskId = run.id,
+                        goal = currentGoal,
+                        conversationId = run.conversationId,
+                        attempted = run.attempted,
+                        startedAt = run.started,
+                        subgoals = V2Subgoals.split(currentGoal),
+                        completedSubgoals = engine?.completedSubgoalCount ?: 0,
+                        recentTurns = engine?.recentTurnLines().orEmpty(),
+                        visualIds = engine?.visualFrameIds().orEmpty(),
+                        checkpoint = engine?.localCheckpoint().orEmpty(),
+                        revision = engine?.localRevision() ?: 1,
+                        acceptedStep = engine?.localAcceptedStep() ?: 0,
+                        localRunId = run.localRunId,
+                        subgoalItems = engine?.subgoalSnapshots().orEmpty(),
+                        lastActionId = engine?.lastActionIdValue().orEmpty(),
+                        actionIssued = engine?.isActionIssued() ?: false,
+                        actionConfirmed = engine?.isActionConfirmed() ?: false,
+                        uncertainEffect = engine?.unresolved ?: false,
+                        holdReason = engine?.currentHoldReason().orEmpty(),
+                        paused = run.paused,
+                        targetPackage = engine?.currentTargetPackage().orEmpty(),
+                        appVersionCode = BuildConfig.VERSION_CODE,
+                        updatedAtMs = System.currentTimeMillis(),
+                        secondaryPreferred = engine?.secondary?.running ?: false,
+                        resumedFromRunId = run.resumedFromRunId,
+                        confirmedReceipt = engine?.durableReceipt(),
+                    ))
+                }, auditBridge = run.auditBridge) { show(run, it) }
             run.engine = runner
+            liveIdentity.read(run.scope)?.takeIf { it.taskId == run.id }?.let { saved ->
+                saved.recentTurns.takeIf { it.isNotEmpty() }?.let(runner::restoreTurns)
+                if (!run.resuming) {
+                    saved.visualIds.takeIf { it.isNotEmpty() }?.let(runner::restoreVisual)
+                }
+                saved.subgoalItems.takeIf { it.isNotEmpty() }?.let(runner::restoreSubgoals)
+                if (run.resuming && saved.attempted) runner.restoreCheckpoint(saved)
+            }
             run.pendingDisplayTarget?.let { requested ->
                 run.pendingDisplayTarget = null
                 app.appScope.launch(Dispatchers.IO) {
@@ -303,21 +561,44 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             // Never replace the session until the old coroutine has left the
             // Android handoff and all its single-use reservations are settled.
             work.join()
-            run.engine?.secondary?.finish(run.paused || outcome?.held == true)
+            // Pause, preview takeover and login hold keep the secondary lease.
+            // Terminal stop/complete still reclaims it in the outer finally.
+            if (!run.paused && outcome?.held != true) {
+                run.engine?.secondary?.finish(false)
+            }
             run.attempted = run.attempted || run.engine?.attempted == true
             settle(run, api, outcome, ::bound)
         }
     }
 
-    private suspend fun settle(run: Session, api: CloudApi, outcome: PlanStatus?, bound: () -> Boolean): Boolean {
+    private suspend fun settle(run: Session, api: CloudApi, reported: PlanStatus?, bound: () -> Boolean): Boolean {
         val pending = run.engine?.unresolved == true
+        val outcome = if (reported != null && !pending && !run.paused && run.nextNote == null &&
+            run.engine?.isActionIssued() == false) {
+            DisplayRecovery.planningResult(reported, run.engine?.currentHoldReason().orEmpty(), run.emptyPlanRetries)
+        } else reported
         val terminal = outcome != null && !outcome.held
         if (pending || outcome?.held == true) next.clear(run.id)
         if (!terminal && !run.stopped.get() && (run.paused || outcome?.held == true)) {
             V2PlanService.release(run.id)
             synchronized(run) {
                 if (outcome != null && !run.paused && !run.retired && !run.stopped.get()) {
-                    mutable.value = run.project(outcome.copy(unresolved = pending))
+                    val engine = run.engine
+                    if (!pending && engine != null && !engine.isActionIssued() &&
+                        DisplayRecovery.canReplan(outcome, engine.currentHoldReason()) &&
+                        run.nextNote == null && !run.displayChanging.get() && bound() &&
+                        !app.appAccess.sensitiveUi && !app.phone.smsLogin.privateLoginActive &&
+                        app.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == false) {
+                        // Reuse executeOne's checkpoint resume. Never resubmit a gesture or amend the goal.
+                        run.emptyPlanRetries++
+                        android.util.Log.i("MikaPlanV2", "task_id=${run.id} recovery=EMPTY_PLAN retry=${run.emptyPlanRetries}")
+                        run.note = ""
+                        run.resuming = true
+                        mutable.value = run.project(outcome.copy(state = "RUNNING", stageLabel = "重新规划",
+                            message = "云端未返回有效动作，正在重新读取页面并规划（${run.emptyPlanRetries}/2）。", thoughtSummary = "", modelSummaryStep = 0))
+                        return true
+                    }
+                    mutable.value = run.project(outcome.copy(unresolved = pending || outcome.unresolved))
                 } else if (run.paused && pending) {
                     mutable.value = mutable.value?.copy(unresolved = true,
                         message = "之前的操作结果待核实，未重复执行。")
@@ -356,9 +637,10 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         V2PlanService.release(run.id)
         val uncertain = pending || runCatching { journal.unresolved(run.scope, run.id) }.getOrDefault(true)
         val cancel = run.stopped.get() || !terminal || outcome?.state in setOf("UNKNOWN", "FAILED")
-        val remote = if (cancel && run.attempted) withTimeoutOrNull(6_000) {
-            runCatching { planState(api.cancelPlanV2(run.id), run.id) }.getOrNull()
-        } else null
+        val remote = if (cancel && run.attempted) DisplayRecovery.cancelAndCheck(
+            cancel = { planState(api.cancelPlanV2(run.id), run.id) },
+            status = { planState(api.planStatusV2(run.id), run.id) },
+        ) else null
         val result = if (outcome != null && terminal && !run.stopped.get()) {
             if (uncertain && run.folder != null) {
                 val reason = "目录操作结果待核实，未自动重试。"
@@ -368,13 +650,22 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             val released = !run.attempted || remote == "CANCELLED"
             val message = when {
                 uncertain -> "已有操作的结果需要核实，未重复执行。"
+                remote == "FAILED" -> "云端任务已失败，本机已停止操作。"
+                remote == "VERIFIED_DONE" -> "云端已完成，本机停止时未取得完整回执，请核对结果。"
+                run.targetExited && released -> "目标应用已退出副屏，任务未完成，已停止后续操作。"
                 !released -> "已停止后续操作，尚未确认云端取消。"
                 !run.attempted -> "已停止，未向云端提交。"
                 else -> "本机已停止后续操作，云端已确认取消。"
             }
             val base = mutable.value?.takeIf { it.taskId == run.id }
                 ?: PlanStatus(run.id, run.scope, 0, "CANCELLED", message)
-            run.project(base.copy(state = if (uncertain || !released) "UNKNOWN" else "CANCELLED", message = message,
+            val stoppedState = when {
+                uncertain -> "UNKNOWN"
+                remote == "FAILED" || (run.targetExited && released) -> "FAILED"
+                released -> "CANCELLED"
+                else -> "UNKNOWN"
+            }
+            run.project(base.copy(state = stoppedState, message = message,
                 unresolved = uncertain, folderWindow = null, stageLabel = "任务停止", thoughtSummary = message))
         }
         synchronized(run) {
@@ -382,6 +673,10 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         }
         archive.record(result) { !run.retired && run.scope == app.cloud.consentScope }
         conversations.attachTaskOutcome(run.conversationId, result) { !run.retired && run.scope == app.cloud.consentScope }
+        run.auditBridge.finish(result, run.engine?.currentTargetPackage()?.ifBlank { null })
+        if (result.verifiedOutcome || result.state in setOf("FAILED", "CANCELLED", "UNKNOWN", "FALSE_DONE", "PARTIAL_DONE")) {
+            liveIdentity.clear(run.scope)
+        }
         return false
     }
 
@@ -409,7 +704,7 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             if (active.get() !== run || run.retired || run.stopped.get() || !state.canResume ||
                 run.scope != app.cloud.consentScope || !coord.selection.value.mode.permitsDevice ||
                 app.appAccess.sensitiveUi || app.phone.smsLogin.privateLoginActive ||
-                text != null && (text.length !in 1..64 || !PlanPrivacy.validGoal(text))) return false
+                text != null && (text.length !in 1..64 || !CloudApi.validIntent(text))) return false
             if (!window.submit(text)) return false
             if (text != null) {
                 run.displayTurns += PlanTurnBoundary(run.transcript.length, state.step)
@@ -438,10 +733,9 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             if (run.stopped.get() || run.paused || run.retired || active.get() !== run) return
             run.paused = true
             run.engine?.wakeForControl("pause")
-            run.engine?.secondary?.revoke()
             run.job?.cancel()
             mutable.value = if (securityHold) state.copy(state = "PAUSED_FOR_HUMAN",
-                message = "已停止副屏采集，请在主屏亲自处理。", stageLabel = "安全接管", thoughtSummary = "")
+                message = SecondarySession.LOGIN_PREVIEW_HOLD, stageLabel = "安全接管", thoughtSummary = "")
             else state.copy(state = "PAUSED", message = "已暂停，由你接管。继续时会重新查看当前画面。",
                 stageLabel = "等待接管", thoughtSummary = "已暂停，保留目标和上次进度。")
             V2PlanService.release(id)
@@ -469,7 +763,8 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             if (!state.held && (!state.running || addition == null)) return false
             if (!state.resumeAllowed) return false
             if (addition != null && (run.engine?.acceptingRevision == false ||
-                    !PlanPrivacy.validGoal(addition) || addition.codePointCount(0, addition.length) > 512 ||
+                    !MikaSafety.permits(ReviewPoint.AMENDMENT, addition) ||
+                    !CloudApi.validIntent(addition) || addition.codePointCount(0, addition.length) > 512 ||
                     run.transcript.codePointCount(0, run.transcript.length) + addition.codePointCount(0, addition.length) > 3072))
                 return false
             if (state.running && addition != null && run.engine != null) {
@@ -520,13 +815,37 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
             }
             return
         }
+        if (!run.displayChanging.compareAndSet(false, true)) return
         app.appScope.launch(Dispatchers.IO) {
-            runCatching { engine.toggleDisplay() }.onFailure { err ->
+            try {
+                if (active.get() === run && !run.stopped.get() && !run.retired && run.engine === engine)
+                    engine.toggleDisplay()
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Exception) {
                 SecondarySession.reportSwitchFailed(
                     toSecondary = !engine.secondary.running,
                     reason = "切换屏幕异常（${err.javaClass.simpleName}）",
                 )
+            } finally {
+                run.displayChanging.set(false)
             }
+        }
+    }
+
+    internal fun deferEntryBack(id: String, pkg: String, preserve: Boolean): Boolean {
+        val run = active.get() ?: return false
+        if (run.id != id || run.paused || run.stopped.get() || run.retired) return false
+        return run.auditBridge.entryHistory.deferOnce(pkg, preserve)
+    }
+
+    internal fun targetExited(id: String) {
+        val run = active.get()?.takeIf { it.id == id } ?: return
+        synchronized(run) {
+            if (active.get() !== run || run.stopped.get() || run.paused || run.retired ||
+                mutable.value?.running != true || run.displayChanging.get()) return
+            run.targetExited = true
+            stop(id)
         }
     }
 
@@ -550,6 +869,8 @@ internal class V2PlanController(private val app: MikaApp, private val coord: Sha
         next.clear()
         active.get()?.let { it.retired = true; stop(it.id) }
         mutable.value = null
+        recoverable.value = null
+        recoverableOfflineState.value = false
         archive.unbind()
         conversations.unbind()
     }

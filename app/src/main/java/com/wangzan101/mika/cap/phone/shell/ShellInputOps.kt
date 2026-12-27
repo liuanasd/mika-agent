@@ -165,6 +165,7 @@ internal fun ShellService.sendAsciiText(displayId: Int, taskId: Int, packageName
 }
 
 internal fun ShellService.sendTap(displayId: Int, x: Int, y: Int): Boolean {
+    if (displayId != Display.DEFAULT_DISPLAY && !ownDisplay(displayId)) return false
     // Route single taps through the humanized bell-curve pressure/size stroke path
     // instead of emitting constant pressure=1f, size=1f synthetic taps.
     val rng = kotlin.random.Random.Default
@@ -175,13 +176,36 @@ internal fun ShellService.sendTap(displayId: Int, x: Int, y: Int): Boolean {
     val xs = intArrayOf(x, (x + jx).coerceAtLeast(0), x)
     val ys = intArrayOf(y, (y + jy).coerceAtLeast(0), y)
     val ts = longArrayOf(0L, midT, dwell)
+    if (displayId != Display.DEFAULT_DISPLAY) {
+        // Unity on a VirtualDisplay accepts a held `input -d` press. A successful
+        // injectInputEvent can still be ignored, so do not stop on the stroke path.
+        val hold = dwell.coerceAtLeast(120L)
+        if (exec("input", "-d", "$displayId", "swipe", "$x", "$y", "$x", "$y", "$hold") == 0) return true
+    }
     if (sendStrokeUnchecked(displayId, xs, ys, ts)) return true
     return exec("input", "-d", "$displayId", "tap", "$x", "$y") == 0
 }
 
 internal fun ShellService.sendStroke(displayId: Int, xs: IntArray, ys: IntArray, times: LongArray): Boolean {
     if (!ownDisplay(displayId)) return false
-    return sendStrokeUnchecked(displayId, xs, ys, times)
+    if (displayId != Display.DEFAULT_DISPLAY && xs.isNotEmpty() && ys.size == xs.size && times.isNotEmpty()) {
+        val dur = times.last().coerceIn(1L, STROKE_MAX_MS)
+        if (xs.size == 1 || (xs.first() == xs.last() && ys.first() == ys.last())) {
+            val hold = dur.coerceAtLeast(120L)
+            if (exec("input", "-d", "$displayId", "swipe",
+                    "${xs.first()}", "${ys.first()}", "${xs.first()}", "${ys.first()}", "$hold") == 0) {
+                return true
+            }
+        } else if (exec("input", "-d", "$displayId", "swipe",
+                "${xs.first()}", "${ys.first()}", "${xs.last()}", "${ys.last()}", "$dur") == 0) {
+            return true
+        }
+    }
+    if (sendStrokeUnchecked(displayId, xs, ys, times)) return true
+    if (xs.isEmpty() || ys.size != xs.size) return false
+    val dur = times.lastOrNull()?.coerceIn(1L, STROKE_MAX_MS) ?: 120L
+    return exec("input", "-d", "$displayId", "swipe",
+        "${xs.first()}", "${ys.first()}", "${xs.last()}", "${ys.last()}", "$dur") == 0
 }
 
 internal fun ShellService.sendStrokeUnchecked(displayId: Int, xs: IntArray, ys: IntArray, times: LongArray): Boolean {

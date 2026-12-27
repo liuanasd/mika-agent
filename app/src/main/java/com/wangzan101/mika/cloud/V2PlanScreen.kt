@@ -8,6 +8,7 @@ import android.os.PersistableBundle
 import android.graphics.Path
 import android.graphics.Region
 import android.os.Build
+import android.graphics.BitmapFactory
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
@@ -18,6 +19,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.BuildConfig
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.a11y.ControlBorderWindow
+import com.wangzan101.mika.cap.phone.a11y.PhoneOcr
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.a11y.GuardedMainDisplay
 import com.wangzan101.mika.core.cloud.GeneralExploreBoundary
@@ -103,7 +105,12 @@ internal class PlanFrame(
     val nativeTaps: NativeTapWitness? = null,
     val geometry: FrameGeometry? = null,
     val supportsMultiTouch: Boolean = true,
+    // Local verification only. Never projected as actions, control refs or checkpoint text.
+    val evidenceText: List<String> = emptyList(),
+    // Transient downsampled colour measurements. Never serialized or sent to the planner.
+    val visualColors: IntArray? = null,
 ) {
+    fun verificationLabels() = items.map { it.text }.ifEmpty { evidenceText }
     val visualEligible: Boolean get() = visualGate == VisualGate.ELIGIBLE
     val nativeReady: Boolean get() = items.size > 2 && items.any { it.clickable || it.scrollable }
     val obscured: Boolean get() = stamp.startsWith("obscured:")
@@ -162,6 +169,10 @@ internal class V2PlanScreen(
     private val taskId: String,
     private val goalRevision: () -> Int,
 ) : PlanScreenDriver {
+    /** Island/main dual entry: the first frames may be the launcher or another
+     * non-sensitive app. Treat that as a start surface until Mika or a goal
+     * target is actually seen; later unrelated takeovers stay obscured. */
+    private var awaitingStartSurface = true
     private val rid = Regex("""[A-Za-z][A-Za-z0-9_.]*:id/[a-zA-Z_][a-zA-Z_0-9.]{0,78}""")
     private val role = Regex("""[a-zA-Z0-9_.$-]{1,96}""")
     private val searchField = Regex("搜索|查找|筛选|search|filter|query", RegexOption.IGNORE_CASE)
@@ -258,26 +269,79 @@ internal class V2PlanScreen(
         }
     }
     private val displayId get() = secondary?.displayId ?: Display.DEFAULT_DISPLAY
+    private var secondaryOriginX = 0
+    private var secondaryOriginY = 0
     private fun windows() = service.windowsOn(displayId).also { batch.get()?.windows?.addAll(it) }
     private fun own(node: AccessibilityNodeInfo?) = node?.also { batch.get()?.nodes?.add(it) }
+    private fun rawBounds(win: AccessibilityWindowInfo) = Rect().also(win::getBoundsInScreen)
+    private fun rawBounds(node: AccessibilityNodeInfo) = Rect().also(node::getBoundsInScreen)
+    private fun localize(box: Rect): Rect {
+        if (displayId == Display.DEFAULT_DISPLAY || (secondaryOriginX == 0 && secondaryOriginY == 0)) return box
+        return Rect(box.left - secondaryOriginX, box.top - secondaryOriginY,
+            box.right - secondaryOriginX, box.bottom - secondaryOriginY)
+    }
+    private fun boundsOnScreen(win: AccessibilityWindowInfo) = localize(rawBounds(win))
+    private fun boundsOnScreen(node: AccessibilityNodeInfo) = localize(rawBounds(node))
 
     private fun window(): AccessibilityWindowInfo {
         checkLease()
         val windows = windows()
         val dm = secondary?.metrics() ?: service.resources.displayMetrics
         val display = Rect(0, 0, dm.widthPixels, dm.heightPixels)
-        fun onDisplay(win: AccessibilityWindowInfo): Rect? =
-            Rect().also(win::getBoundsInScreen).takeIf { it.intersect(display) }
+        fun onDisplay(win: AccessibilityWindowInfo): Rect? {
+            val raw = rawBounds(win)
+            if (displayId != Display.DEFAULT_DISPLAY &&
+                SecondaryPolicy.secondaryWindowCoversDisplay(
+                    raw.left, raw.top, raw.right, raw.bottom, display.width(), display.height())) {
+                return Rect(0, 0, display.width(), display.height())
+            }
+            return Rect(raw).takeIf { it.intersect(display) }
+        }
         val applications = windows.filter {
             it.type == AccessibilityWindowInfo.TYPE_APPLICATION && onDisplay(it) != null
         }
         val active = applications.filter { it.isFocused || it.isActive }
+        val secondarySole = if (displayId != Display.DEFAULT_DISPLAY && active.isEmpty()) {
+            applications.singleOrNull()?.takeIf { win ->
+                SecondaryPolicy.secondaryWindowAdmissible(
+                    win.isFocused, win.isActive, windows.any { it.isFocused })
+            }
+        } else null
         val anchor = active.filter { it.isFocused }.maxByOrNull { it.layer }
             ?: active.maxByOrNull { it.layer }
-            ?: throw PlanHalt("WINDOW_UNCERTAIN", "无法确认当前应用窗口。")
+            ?: secondarySole
+            ?: run {
+                val rootId = own(service.rootInActiveWindow)?.windowId
+                val index = activeRootIndex(applications.map { it.id }, rootId)
+                if (index >= 0) applications[index]
+                else {
+                    val covering = applications.maxByOrNull { win ->
+                        onDisplay(win)?.let { box -> box.width().toLong() * box.height() } ?: 0L
+                    }
+                    val box = covering?.let { onDisplay(it) }
+                    val dmNow = secondary?.metrics() ?: service.resources.displayMetrics
+                    if (covering != null && box != null &&
+                        (applications.size == 1 || SecondaryPolicy.mainWindowCoversDisplay(
+                            box.left, box.top, box.right, box.bottom,
+                            dmNow.widthPixels, dmNow.heightPixels))) covering
+                    else throw PlanHalt("WINDOW_UNCERTAIN", "暂时无法确认当前应用窗口。")
+                }
+            }
         val anchorBounds = requireNotNull(onDisplay(anchor))
         val owner = own(anchor.root)?.packageName?.toString()
-            ?: throw PlanHalt("NO_WINDOW", "当前应用窗口尚未准备好。")
+        if (owner == null) {
+            // Unity/privacy canvases can expose a covering island window with no
+            // readable root. Keep the helper-bound vision surface instead of dying.
+            if (displayId != Display.DEFAULT_DISPLAY &&
+                secondary?.running == true &&
+                secondary.helperVisionSurface(windows)) {
+                secondaryOriginX = 0
+                secondaryOriginY = 0
+                secondary.verifyWindow(anchor)
+                return anchor
+            }
+            throw PlanHalt("NO_WINDOW", "当前应用窗口尚未准备好。")
+        }
         // After a modal is presented, OEMs can report keyboard focus on the previous
         // activity. Prefer the overlapping top window of that same app; never merge trees.
         val win = applications.asSequence()
@@ -293,6 +357,16 @@ internal class V2PlanScreen(
                 (other.isFocused || other.isActive ||
                     other.type == AccessibilityWindowInfo.TYPE_APPLICATION && other.layer > win.layer)
         }, "WINDOW_TRANSITION", "应用窗口正在切换。")
+        val raw = rawBounds(win)
+        if (displayId != Display.DEFAULT_DISPLAY &&
+            SecondaryPolicy.secondaryWindowCoversDisplay(
+                raw.left, raw.top, raw.right, raw.bottom, display.width(), display.height())) {
+            secondaryOriginX = raw.left
+            secondaryOriginY = raw.top
+        } else {
+            secondaryOriginX = 0
+            secondaryOriginY = 0
+        }
         secondary?.verifyWindow(win)
         return win
     }
@@ -307,8 +381,8 @@ internal class V2PlanScreen(
                 kind == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
             val resName = node.viewIdResourceName.orEmpty()
             val safety = SafetyPreferences.current()
-            val blockedByPrivilege = captchaId.containsMatchIn(resName) ||
-                (!safety.allowS1 && (credential || privileged.containsMatchIn(resName)))
+            val blockedByPrivilege = credential || (!safety.allowS1 &&
+                (captchaId.containsMatchIn(resName) || privileged.containsMatchIn(resName)))
             planRequire(!blockedByPrivilege,
                 "PROTECTED_SCREEN", "涉及凭据、资金或安全验证，已停止采集。")
             if (node.windowId != wid || node.packageName?.toString() != pkg ||
@@ -331,6 +405,7 @@ internal class V2PlanScreen(
     private var handoff: Handoff? = null
     private fun remember(source: PlanApp?, entry: String? = null) {
         handoff = source?.let { Handoff(it, entry, SystemClock.elapsedRealtime() + 7_500L) }
+        secondary?.expectSystemLink(source, goal, handoff?.until ?: 0L)
     }
     private fun visualGate(pkg: String, complete: Boolean, entries: List<Row>): VisualGate {
         val allowS1 = SafetyPreferences.current().allowS1
@@ -367,15 +442,15 @@ internal class V2PlanScreen(
             clickableParent(target)?.path != control.navigationOwner) return false
         val principal = targets.singleOrNull { it.pkg == frame.pkg } ?: return false
         if (PlanApplications.bind(app, frame.pkg, principal.label) != principal) return false
-        val box = Rect().also(target.node::getBoundsInScreen)
-        val firstBounds = Rect().also(first::getBoundsInScreen)
-        if (box.isEmpty || firstBounds != Rect().also(last::getBoundsInScreen) ||
+        val box = boundsOnScreen(target.node)
+        val firstBounds = boundsOnScreen(first)
+        if (box.isEmpty || firstBounds != boundsOnScreen(last) ||
             !firstBounds.contains(box)) return false
         // No exemptions for our island or an outside overlay if either covers the target.
         // A dedicated, separately authenticated paint-only View is never a touch target.
         return windows().none { other ->
             other.id != last.id && other.layer >= last.layer && !ControlBorderWindow.paintOnly(other) &&
-                Rect.intersects(Rect().also(other::getBoundsInScreen), box)
+                Rect.intersects(boundsOnScreen(other), box)
         }
     }
 
@@ -411,16 +486,72 @@ internal class V2PlanScreen(
         }
     }
 
+    /** Sparse or rotating game windows can be helper-bound on the island without a
+     * readable accessibility root. Keep the observation on that display and let L2
+     * vision drive the next step; never substitute Display 0 pixels. */
+    private fun inspectSecondaryVision(launched: String?, generation: Long): Live? {
+        val session = secondary ?: return null
+        if (!session.running || displayId == Display.DEFAULT_DISPLAY) return null
+        if (!session.helperVisionSurface()) return null
+        val pkg = session.currentPackage() ?: return null
+        if (PlanApplications.sensitivePackage(app, pkg) ||
+            com.wangzan101.mika.DevPrivacyFence.privateApp(pkg)) {
+            throw PlanHalt("PROTECTED_SCREEN", "涉及身份、资产或系统授权，请亲自处理。")
+        }
+        val target = targets.singleOrNull { it.pkg == pkg }
+            ?: PlanApplications.bindDynamic(app, pkg)
+            ?: return null
+        if (launched != null && pkg != launched) {
+            throw PlanHalt("LAUNCH_PENDING", "目标应用尚未进入前台。")
+        }
+        if (!app.appAccess.current().canShare(pkg)) return null
+        awaitingStartSurface = false
+        val listed = service.windowsOn(displayId)
+        val islandWindow = try {
+            listed.firstOrNull { win ->
+                win.type == AccessibilityWindowInfo.TYPE_APPLICATION && win.displayId == displayId
+            }?.id ?: session.currentTask().coerceAtLeast(0)
+        } finally {
+            listed.forEach { runCatching { it.recycle() } }
+        }
+        val stamp = planHash("$pkg:${session.currentTask()}:$generation:$displayId".toByteArray())
+        return Live(
+            PlanFrame(
+                pkg, target.version, stamp, islandWindow, generation,
+                emptyList(), foreground = target.takeUnless { candidate -> targets.any { it.pkg == candidate.pkg } },
+                nodeCount = 0, visualGate = VisualGate.ELIGIBLE,
+                boundDisplay = displayId,
+            ),
+            emptyMap(),
+        )
+    }
+
     private fun inspect(launched: String? = null, read: NavigationRead? = null, visualRead: Boolean = false,
                         passivePlanningRead: Boolean = false, detour: ProtectedBack.Probe? = null): Live {
         val eventAtStart = if (detour != null) ScreenAccessibility.lastEventUptimeMs(displayId) else 0L
         val generation = ScreenAccessibility.windowGeneration()
-        val win = window()
-        val root = own(win.root) ?: throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
+        val win = try {
+            window()
+        } catch (e: PlanHalt) {
+            if (e.reason in setOf("WINDOW_UNCERTAIN", "NO_WINDOW")) {
+                inspectSecondaryVision(launched, generation)?.let { return it }
+            }
+            throw e
+        }
+        val root = own(win.root)
+        if (root == null) {
+            inspectSecondaryVision(launched, generation)?.let { return it }
+            throw PlanHalt("NO_WINDOW", "当前应用没有可核对的页面。")
+        }
         val pkg = root.packageName?.toString() ?: throw PlanHalt("NO_PACKAGE", "无法确认当前应用。")
         val direct = targets.singleOrNull { it.pkg == pkg }?.takeUnless {
             PlanPrivacy.prohibits(goal, it.label) || PlanPrivacy.prohibits(goal, it.pkg)
         }
+        // Vivo shows PackageInterceptActivity while a just-issued launch is waiting
+        // for the OEM start prompt. That overlay is not the target app and is not a
+        // credential page; keep waiting instead of holding PROTECTED_SCREEN.
+        if (launched != null && isLaunchInterceptPackage(pkg))
+            throw PlanHalt("LAUNCH_PENDING", "目标应用尚未进入前台。")
         if (pkg != app.packageName && PlanApplications.sensitivePackage(app, pkg))
             throw PlanHalt("PROTECTED_SCREEN", "涉及身份、资产或系统授权，请亲自处理。")
         val link = handoff?.takeIf { SystemClock.elapsedRealtime() < it.until }
@@ -440,23 +571,31 @@ internal class V2PlanScreen(
             val manager = service.createDisplayContext(panel)
                 .createWindowContext(android.view.WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, null)
                 .getSystemService(android.view.WindowManager::class.java)
-            val bounds = Rect().also(win::getBoundsInScreen)
+            val bounds = boundsOnScreen(win)
             planRequire(win.isActive && win.isFocused && !bounds.isEmpty &&
                 manager?.maximumWindowMetrics?.bounds?.contains(bounds) == true,
                 "WINDOW_TRANSITION", "目标应用窗口正在进入屏幕。")
         }
         if (pkg == app.packageName) {
+            awaitingStartSurface = false
             // Never collect this app's own text. Report only the root's child count for diagnosis.
             return Live(PlanFrame(pkg, BuildConfig.VERSION_CODE.toString(), "entry", win.id, generation,
                 emptyList(), nodeCount = root.childCount), emptyMap())
         }
         val target = direct ?: child ?: run {
+            if (awaitingStartSurface && launched == null) {
+                // Same start contract as Mika home: do not inspect the foreign
+                // surface, but allow the shared planner to open the goal target.
+                return Live(PlanFrame(app.packageName, BuildConfig.VERSION_CODE.toString(), "entry", win.id,
+                    generation, emptyList(), nodeCount = root.childCount), emptyMap())
+            }
             // An unrelated foreground takeover is opaque. Never inspect its controls, project
             // its identity or treat it as evidence; only re-open an existing task entry.
             val local = "obscured:" + planHash(pkg.toByteArray())
             return Live(PlanFrame(app.packageName, BuildConfig.VERSION_CODE.toString(), local, win.id,
                 generation, emptyList(), visualGate = VisualGate.OBSCURED), emptyMap())
         }
+        awaitingStartSurface = false
         if (direct != null) planRequire(PlanApplications.bind(app, pkg, direct.label) == direct,
             "APP_CHANGED", "目标应用的签名或版本已变化。")
         var omitted = false
@@ -491,14 +630,14 @@ internal class V2PlanScreen(
         var loadingIndicator = false
         for (row in entries) {
             val n = row.node
-            val box = Rect().also(n::getBoundsInScreen)
+            val box = boundsOnScreen(n)
             val resource = n.viewIdResourceName.orEmpty()
             val raw = n.text?.take(321)?.toString().orEmpty()
             val desc = n.contentDescription?.take(321)?.toString().orEmpty()
             val hint = n.hintText?.take(321)?.toString().orEmpty()
             val combined = "$raw $desc $hint"
             val sensitive = PlanPrivacy.protected(combined) || PlanPrivacy.hiddenId(resource)
-            val isCaptcha = GeneralExploreBoundary.isChallenge(combined) || AntiBanController.isRiskControlPrompt(combined)
+            val isCaptcha = !SafetyPreferences.current().allowS1 && GeneralExploreBoundary.isChallenge(combined)
             val challenge = isCaptcha || (!SafetyPreferences.current().allowS1 && privateLabel.containsMatchIn(combined))
             val sparse = sensitive && (n.isEditable || entries.size < 10 || n.isFocused)
             if (challenge || sparse) {
@@ -594,7 +733,7 @@ internal class V2PlanScreen(
         fun toolbar(row: Row) = row.inChrome || generateSequence(row.parent) { it.parent }.take(3)
             .takeWhile { !it.node.isScrollable && !it.node.isEditable }
             .any { it in titleAreas && it.nestedAction }
-        val windowBounds = Rect().also(win::getBoundsInScreen)
+        val windowBounds = boundsOnScreen(win)
         fun exactOwner(row: Row, owner: Row?, text: String, reject: (String) -> String): String {
             if (!complete) return reject("TREE_LIMIT")
             if (owner == null || owner === row || row.node.isClickable) return reject("NO_PARENT")
@@ -607,8 +746,8 @@ internal class V2PlanScreen(
             if (parents.filter { it.node.isClickable }.singleOrNull() !== owner) return reject("MULTI_OWNER")
             if (owner.node.collectionItemInfo == null && generateSequence(owner.parent) { it.parent }
                     .none { it.node.isScrollable || it.node.collectionInfo != null }) return reject("NOT_LIST")
-            val titleBox = Rect().also(row.node::getBoundsInScreen)
-            val rowBox = Rect().also(owner.node::getBoundsInScreen)
+            val titleBox = boundsOnScreen(row.node)
+            val rowBox = boundsOnScreen(owner.node)
             val x = titleBox.centerX()
             val y = titleBox.centerY()
             if (!windowBounds.contains(x, y) || !rowBox.contains(x, y) ||
@@ -675,7 +814,7 @@ internal class V2PlanScreen(
                     if (it.isNotEmpty()) navigationProbe = "OK"
                 }
             } else ""
-            val nodeBox = Rect().also(n::getBoundsInScreen)
+            val nodeBox = boundsOnScreen(n)
             val bounds1000 = normalizedBounds1000(
                 nodeBox.left, nodeBox.top, nodeBox.right, nodeBox.bottom,
                 display.widthPixels, display.heightPixels,
@@ -727,9 +866,9 @@ internal class V2PlanScreen(
         // as capture itself, never a blanket exemption on the visual branch.
         val visualRace = displayId == Display.DEFAULT_DISPLAY && sameWindow && raced && visualRead && gate == VisualGate.ELIGIBLE &&
             win.isActive && win.isFocused && latest.isActive && latest.isFocused &&
-            Rect().also(win::getBoundsInScreen) == Rect().also(latest::getBoundsInScreen)
+            boundsOnScreen(win) == boundsOnScreen(latest)
         val reboundGeneration = if (visualRace) try {
-            val bounds = Rect().also(win::getBoundsInScreen)
+            val bounds = boundsOnScreen(win)
             val lease = { current() && service === ScreenAccessibility.instance.value &&
                 app.appAccess.current().canShare(pkg) }
             if (passivePlanningRead && V36NativeRead.passive(items)) {
@@ -763,7 +902,7 @@ internal class V2PlanScreen(
                     else -> planHash(title.toString().toByteArray())
                 }
             } else null), live, taps,
-            entries.filter { it.directlyBlocked }.map { Rect().also(it.node::getBoundsInScreen) })
+            entries.filter { it.directlyBlocked }.map { boundsOnScreen(it.node) })
         if (read != null && (raced || read.recheck)) {
             planRequire(sameNavigationSurface(read, observation, win, latest), "SCREEN_CHANGED", "页面刚刚发生变化，未执行旧动作。")
             if (raced || ScreenAccessibility.windowGeneration() != generation)
@@ -795,35 +934,53 @@ internal class V2PlanScreen(
         // (never substituting Display 0 pixels) so hybrid/pure-vision tasks run seamlessly on VD.
         if (displayId != Display.DEFAULT_DISPLAY) {
             planRequire(!rebind && frame.region == null, "STALE_FRAME", "请重新核验副屏。")
-            if (wantImage && frame.visualEligible && secondary?.running == true && secondary.displayId == displayId) {
-                val vdRes = secondary.captureCurrentResult(maxBytes = VisualJpeg.MAX_BYTES, preferFresh = settleAfterAction)
+            val island = secondary
+            if (wantImage && frame.visualEligible && island?.running == true && island.displayId == displayId) {
+                island.ensureLandscapeIsland()
+                var vdRes = island.captureCurrentResult(
+                    maxBytes = VisualJpeg.MAX_BYTES, preferFresh = settleAfterAction, waitFreshMs = 800L)
+                // Sparse game surfaces often miss the first VirtualDisplay buffer.
+                // Retry while the helper-bound island is still alive; do not hold
+                // for the main screen on a transient empty capture.
+                var captureAttempt = 0
+                while (vdRes == null && captureAttempt < 7 &&
+                    island.running && island.displayId == displayId &&
+                    island.helperVisionSurface()) {
+                    captureAttempt++
+                    delay(220L)
+                    vdRes = island.captureCurrentResult(
+                        maxBytes = VisualJpeg.MAX_BYTES, preferFresh = false, waitFreshMs = 800L)
+                }
                 if (vdRes != null) {
                     val bounds = if (vdRes.width > 0 && vdRes.height > 0) Rect(0, 0, vdRes.width, vdRes.height)
-                    else secondary.currentBounds() ?: Rect(0, 0, 720, 1440)
+                    else island.currentBounds() ?: Rect(0, 0, 720, 1440)
                     val digest = ShellPureVisionScreen.computeContentDHash64(vdRes.jpeg)
                     val geo = FrameGeometry.fullDisplay(
                         displayId = displayId,
                         width = bounds.width(),
                         height = bounds.height(),
-                        taskId = secondary.currentTask(),
+                        taskId = island.currentTask(),
                         windowId = frame.window,
                         frameSeq = vdRes.frameSeq,
                         fresh = vdRes.fresh,
                     )
+                    val ocrItems = ocrSecondaryCanvas(vdRes.jpeg, bounds.width(), bounds.height())
                     val lifted = PlanFrame(
                         pkg = frame.pkg,
                         version = frame.version,
                         stamp = frame.stamp,
                         window = frame.window,
                         generation = frame.generation,
-                        items = frame.items,
+                        items = V33PlanProjection.attachIslandOcr(frame.items, ocrItems),
                         foreground = frame.foreground,
-                        nodeCount = frame.nodeCount,
+                        nodeCount = maxOf(frame.nodeCount, ocrItems.size),
                         visualGate = frame.visualGate,
                         region = bounds,
                         nativeSource = frame,
                         localTitleDigest = digest.ifBlank { frame.localTitleDigest },
-                        loadingIndicator = frame.loadingIndicator,
+                        loadingIndicator = frame.loadingIndicator || ocrItems.any {
+                            it.text.contains("%") && it.text.any(Char::isDigit)
+                        },
                         boundDisplay = frame.boundDisplay,
                         nativeTaps = frame.nativeTaps,
                         geometry = geo,
@@ -836,7 +993,15 @@ internal class V2PlanScreen(
                     return V33Observation(lifted, rawJpeg = vdRes.jpeg)
                 }
             }
-            if (frame.items.isEmpty()) throw PlanHalt("SECONDARY_HANDOFF", "此页需要主屏，已暂停。", "HELD")
+            // Sparse Unity/privacy canvases are unreadable from accessibility.
+            // Never plan from a SurfaceView-only tree, or from OCR boxes without
+            // the matching island JPEG: Relay rejects OcrText on an L1 offer.
+            if (frame.items.size <= 8 || frame.items.any { it.role == "OcrText" }) {
+                if (secondary?.running == true && secondary.helperVisionSurface()) {
+                    throw PlanHalt("STALE_FRAME", "副屏画面尚未就绪，正在重新识屏。")
+                }
+                throw PlanHalt("SECONDARY_HANDOFF", "此页需要主屏，已暂停。", "HELD")
+            }
             return V33Observation(frame)
         }
         val expected = frame.nativeSource ?: frame
@@ -908,7 +1073,7 @@ internal class V2PlanScreen(
             val w = window()
             planRequire(w.id == expected.window && w.isActive && w.isFocused &&
                 own(w.root)?.packageName?.toString() == expected.pkg, "STALE_FRAME", "加载时前台窗口已变化。")
-            Rect().also(w::getBoundsInScreen)
+            boundsOnScreen(w)
         }
         while (true) {
             val previousWait = waiting
@@ -1007,21 +1172,21 @@ internal class V2PlanScreen(
         val frame = observation.frame
         checkLease()
         val win = window()
-        val bounds = Rect().also(win::getBoundsInScreen)
+        val bounds = boundsOnScreen(win)
         val display = secondary?.metrics() ?: service.resources.displayMetrics
         planRequire(win.id == frame.window && own(win.root)?.packageName?.toString() == frame.pkg &&
             bounds.contains(area) && Rect(0, 0, display.widthPixels, display.heightPixels).contains(area) &&
             live.blockedBounds.none { Rect.intersects(it, area) } &&
             windows().none { other ->
                 other.id != win.id && other.layer >= win.layer && !ControlBorderWindow.paintOnly(other) &&
-                    Rect.intersects(Rect().also(other::getBoundsInScreen), area)
+                    Rect.intersects(boundsOnScreen(other), area)
             }, "WINDOW_TRANSITION", "屏幕目标暂时被遮挡。")
         val item = frame.target(proposal.targetRef)
         PlanPrivacy.guardVisual(goal, item, proposal.type)
         // An OCR line cannot disguise a disabled, protected or differently
         // labelled native action at the same point.
         for ((ref, node) in live.nodes) {
-            if (!Rect().also(node::getBoundsInScreen).contains(x, y)) continue
+            if (!boundsOnScreen(node).contains(x, y)) continue
             val bound = live.frame.target(ref)
             if (bound.scrollable && !bound.clickable) continue
             planRequire(node.isVisibleToUser && node.isEnabled && !node.isPassword && !node.isEditable &&
@@ -1048,7 +1213,7 @@ internal class V2PlanScreen(
         var previous: PlanFrame? = null
         var latestValid: PlanFrame? = null
         // Re-observe a slow launch, never re-issue it. An unexpected package is not read.
-        val rounds = if (launched == null) 22 else 42
+        val rounds = if (launched == null && secondary?.running != true) 22 else 42
         var last: PlanHalt? = null
         var waitedForTransition = false
         repeat(rounds) { attempt ->
@@ -1056,7 +1221,10 @@ internal class V2PlanScreen(
             try {
                 // If Android silently declined the launch, the last observations must describe
                 // the actual previous app rather than fabricate a successful transition.
-                val frame = withNodes { inspect(launched.takeIf { attempt < rounds - 4 }, detour = detour).frame }
+                // Keep waiting while the OEM launch intercept is still the last halt.
+                val stillLaunching = launched != null &&
+                    (attempt < rounds - 4 || last?.reason == "LAUNCH_PENDING")
+                val frame = withNodes { inspect(launched.takeIf { stillLaunching }, detour = detour).frame }
                 latestValid = frame
                 if ((!repeatFrame || previous?.same(frame) == true) && (ready(frame) || attempt == rounds - 1))
                     return@withContext frame
@@ -1146,6 +1314,11 @@ internal class V2PlanScreen(
          * Removes legacy !nestedAction and descendants <= 4 blocks so complex job/product/feed
          * cards with 10+ children and nested X/favorite buttons remain clickable targets.
          */
+        internal fun activeRootIndex(windowIds: List<Int>, rootId: Int?): Int {
+            if (rootId == null || rootId < 0) return -1
+            return windowIds.indices.singleOrNull { windowIds[it] == rootId } ?: -1
+        }
+
         internal fun isClickableCardRow(
             isClickable: Boolean,
             isVisibleToUser: Boolean,
@@ -1159,6 +1332,11 @@ internal class V2PlanScreen(
         ): Boolean = isClickable && isVisibleToUser && isEnabled &&
             (allowS1 || !isPassword) && !isEditable && !isScrollable &&
             (isSelf || !dangerous)
+
+        internal fun isLaunchInterceptPackage(pkg: String): Boolean =
+            pkg == "com.android.packageinstaller" ||
+                pkg == "com.google.android.packageinstaller" ||
+                pkg.endsWith(".packageinstaller")
 
         internal fun shouldRetainVisibleNode(
             blocked: Boolean,
@@ -1187,19 +1365,19 @@ internal class V2PlanScreen(
 
     /** Do not use a cloud-provided coordinate. A gesture belongs to the exact currently bound node. */
     private fun gestureFor(live: Live, row: Row): GestureDescription? {
-        val bounds = Rect().also(row.node::getBoundsInScreen)
+        val bounds = boundsOnScreen(row.node)
         val (x, y) = AntiBanController.jitterPoint(bounds, SafetyPreferences.current().antiBanEnabled)
         val display = secondary?.metrics() ?: service.resources.displayMetrics
         if (bounds.width() < 4 || bounds.height() < 4 || x !in 0 until display.widthPixels ||
             y !in 0 until display.heightPixels || live.blockedBounds.any { it.contains(x, y) }) return null
         val win = window()
-        if (win.id != live.frame.window || !Rect().also(win::getBoundsInScreen).contains(x, y)) return null
+        if (win.id != live.frame.window || !boundsOnScreen(win).contains(x, y)) return null
         if (windows().any { other ->
                 other.id != win.id && other.layer >= win.layer && !ControlBorderWindow.paintOnly(other) &&
                     if (Build.VERSION.SDK_INT >= 30) {
                     Region().also(other::getRegionInScreen).contains(x, y)
                 } else {
-                    Rect().also(other::getBoundsInScreen).contains(x, y)
+                    boundsOnScreen(other).contains(x, y)
                 }
             }) return null
         val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
@@ -1278,7 +1456,7 @@ internal class V2PlanScreen(
         val fresh = next
         val exact = fresh.taps[ref] ?: return accepted
         val displayMetrics = secondary?.metrics() ?: service.resources.displayMetrics
-        val bounds = Rect().also(exact.node::getBoundsInScreen)
+        val bounds = boundsOnScreen(exact.node)
         val (tx, ty) = AntiBanController.jitterPoint(bounds, SafetyPreferences.current().antiBanEnabled)
         val shellHelper = app.phone.hub.shell.value
         val gameOrCanvas = fresh.frame.items.size <= 3 || fresh.frame.region != null
@@ -1473,6 +1651,8 @@ internal class V2PlanScreen(
             currentCoroutineContext().ensureActive()
             val native = frame.nativeSource ?: frame
             val live = inspect(visualRead = frame.region != null)
+            planRequire(live.frame.boundDisplay == frame.boundDisplay && live.frame.boundDisplay == displayId,
+                "DISPLAY_SWITCHED", "任务已切换屏幕，未使用原屏幕的操作。")
             planRequire(live.frame.pkg == native.pkg || proposal.type == "open_app",
                 "STALE_FRAME", "前台应用已切换，本次动作未执行。")
             val reboundControl = if (proposal.type == "tap" && proposal.targetRef.isNotBlank() &&
@@ -1488,7 +1668,7 @@ internal class V2PlanScreen(
             }
             val dm = secondary?.metrics() ?: service.resources.displayMetrics
             val fullBounds = frame.region ?: Rect(0, 0, dm.widthPixels, dm.heightPixels)
-            val plannedBox = node?.let { Rect().also(it::getBoundsInScreen) }
+            val plannedBox = node?.let { boundsOnScreen(it) }
                 ?: plannedItem?.takeIf { it.bounds1000.size == 4 }?.let { item ->
                     Rect(
                         V33PlanGesture.mapNormX(item.bounds1000[0], fullBounds),
@@ -1547,7 +1727,7 @@ internal class V2PlanScreen(
                         gameOrCanvas = gameOrCanvas,
                         handoff = {
                             handoff()
-                            if (proposal.type == "tap" && !labelText.isNullOrBlank()) remember(source, labelText)
+                            if (proposal.type == "tap" && (!labelText.isNullOrBlank() || source?.systemApp == true)) remember(source, labelText)
                             else remember(null)
                         },
                         route = route,
@@ -1636,4 +1816,38 @@ internal class V2PlanScreen(
                 else -> false
             }
         } }
+}
+
+/** Unity canvases hide lobby/privacy text from accessibility. Local OCR of the
+ * island JPEG restores those labels so the planner can tap 同意 / 英雄 without
+ * treating the page as a blank loading surface. */
+internal suspend fun ocrSecondaryCanvas(jpeg: ByteArray, width: Int, height: Int): List<PlanControl> {
+    if (jpeg.isEmpty() || width <= 0 || height <= 0) return emptyList()
+    val decoded = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size) ?: return emptyList()
+    val lines = try {
+        withTimeoutOrNull(8_000L) { PhoneOcr.read(decoded) } ?: emptyList()
+    } catch (cancel: kotlinx.coroutines.CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        emptyList()
+    }
+    val crop = Rect(0, 0, width, height)
+    return lines.mapIndexedNotNull { index, line ->
+        val text = line.text.trim().take(160)
+        val b = line.bounds
+        if (text.isEmpty() || b.size != 4 || PlanPrivacy.protected(text)) return@mapIndexedNotNull null
+        if (b[0] !in 0..999 || b[1] !in 0..999 || b[2] !in 1..1000 || b[3] !in 1..1000 ||
+            b[0] >= b[2] || b[1] >= b[3]) return@mapIndexedNotNull null
+        val box = Rect(
+            V33PlanGesture.mapNormX(b[0], crop),
+            V33PlanGesture.mapNormY(b[1], crop),
+            V33PlanGesture.mapNormX(b[2], crop),
+            V33PlanGesture.mapNormY(b[3], crop),
+        )
+        if (box.width() < 4 || box.height() < 4) return@mapIndexedNotNull null
+        PlanControl(
+            "ocr${index + 1}", "", text, "OcrText", true, false, true, "", null, false, "",
+            false, "", bounds1000 = b, screenBounds = box,
+        )
+    }.distinctBy { it.text to it.bounds1000 }.take(24)
 }

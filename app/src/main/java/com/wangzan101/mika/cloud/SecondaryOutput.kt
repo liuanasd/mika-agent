@@ -233,6 +233,45 @@ internal class SecondaryOutput(
         foldedPosts = posted
     }
 
+    /** Swap the island buffer to a new size. The installer must attach the new
+     * surface to the same VirtualDisplay; failure keeps the previous buffer. */
+    @Synchronized fun resizeIsland(newWidth: Int, newHeight: Int, newDpi: Int = dpi,
+                                   install: (Surface, Int, Int, Int) -> Boolean): Boolean {
+        if (closed || stopped || newWidth <= 0 || newHeight <= 0) return false
+        if (newWidth == width && newHeight == height && newDpi == dpi) return true
+        val previousW = width
+        val previousH = height
+        val previousDpi = dpi
+        width = newWidth
+        height = newHeight
+        dpi = newDpi
+        val candidate = runCatching { sink() }.getOrNull()
+        if (candidate == null) {
+            width = previousW
+            height = previousH
+            dpi = previousDpi
+            return false
+        }
+        val installed = runCatching { install(candidate.surface, newWidth, newHeight, newDpi) }.getOrDefault(false)
+        if (!installed) {
+            candidate.close()
+            width = previousW
+            height = previousH
+            dpi = previousDpi
+            return false
+        }
+        val old = reader
+        reader = candidate
+        cadence.reset()
+        reader.setOnImageAvailableListener(::receive, handler)
+        old.close()
+        freshness.onResized(newWidth, newHeight)
+        clear(clearCapture = true)
+        handler.post { receive(candidate) }
+        DevTraceLog.i("MikaSideDisplay", "vd_resized width=$width height=$height dpi=$dpi")
+        return true
+    }
+
     @Synchronized fun onResized(newWidth: Int, newHeight: Int, newDpi: Int = dpi) {
         if (newWidth <= 0 || newHeight <= 0) return
         val changed = newWidth != width || newHeight != height || newDpi != dpi
@@ -277,6 +316,8 @@ internal class SecondaryOutput(
      * without dropping post-launch / post-gesture animations; if a newer frame already arrived
      * since the previous capture, it is encoded immediately without waiting for a timeout.
      */
+    fun markActionEnd() = freshness.markConsumed(freshness.currentSeq())
+
     suspend fun captureJpeg(
         maxBytes: Int = VisualJpeg.MAX_BYTES,
         waitFreshMs: Long = 450L,

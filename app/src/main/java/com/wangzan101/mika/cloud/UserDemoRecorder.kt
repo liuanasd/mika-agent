@@ -2,7 +2,6 @@ package com.wangzan101.mika.cloud
 
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityEvent
-import com.wangzan101.mika.settings.SafetyPreferences
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -94,7 +93,7 @@ internal object UserDemoRecorder {
         }
         val source = runCatching { event.source }.getOrNull()
         try {
-            if (source != null && source.isPassword && !SafetyPreferences.current().allowS1) return
+            if (source != null && source.isPassword) return
             val rawRes = source?.viewIdResourceName?.trim().orEmpty()
             val rawRole = (source?.className ?: event.className)?.toString()?.substringAfterLast('.').orEmpty()
             val rawLabel = (source?.text ?: source?.contentDescription ?: event.contentDescription

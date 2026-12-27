@@ -8,6 +8,7 @@ import kotlinx.serialization.json.JsonArray
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
 import okhttp3.mockwebserver.MockResponse
@@ -51,7 +52,24 @@ class CloudStepTimeoutBudgetTest {
         planApi.planV2(kotlinx.serialization.json.buildJsonObject {})
         val planStep = budgets.getValue("/api/v1/agent/step")
         assertTrue("planV2 readTimeout must exceed 65s, got ${planStep.read}", planStep.read > 65_000)
-        assertEquals(Budget(10_000, 15_000, 75_000, 85_000L, "close"), planStep)
+        assertEquals(Budget(10_000, 15_000, 75_000, 85_000L, null), planStep)
+    }
+
+    @Test fun adjacentPlanStepsReuseSuccessButNotAnErrorConnection() = runBlocking {
+        val client = OkHttpClient().forPlanSteps()
+        assertTrue(!client.retryOnConnectionFailure)
+        MockWebServer().use { server ->
+            server.start()
+            val codes = listOf(200, 200, 503, 200)
+            codes.forEach { server.enqueue(MockResponse().setResponseCode(it).setBody("{}")) }
+            val frame = kotlinx.serialization.json.buildJsonObject {}
+            codes.forEach { expected ->
+                val req = Request.Builder().url(server.url("/agent/step")).post("{}".toRequestBody()).build()
+                assertEquals(expected, planV2Exchange(client, req, frame) {}.status)
+            }
+            assertEquals(4, server.requestCount)
+            assertEquals(listOf(0, 1, 2, 0), List(4) { server.takeRequest().sequenceNumber })
+        }
     }
 
     @Test fun transientFailureAndNextStepAttemptGetDifferentTcpConnectionsWithoutDrainingNormalPool() {

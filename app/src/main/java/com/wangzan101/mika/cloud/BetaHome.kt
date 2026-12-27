@@ -344,7 +344,7 @@ private fun BetaCard(title: String, content: @Composable () -> Unit) {
 }
 
 internal fun cloudError(code: String): String = when (code) {
-    "PLAN_LOCAL_PRIVACY" -> "请移除账号、凭据或财产等敏感内容。本次要求未上传。"
+    "PLAN_LOCAL_PRIVACY" -> "本次要求未能提交。"
     "PLAN_USE_HOME" -> "请在 Mika 首页直接提交本次要求。"
     "FOLLOW_UP_FENCED" -> "任务或设备状态已变，未继续处理之前的排队要求。请核对最新回执。"
     "E_STOP_IDENTITY_UNAVAILABLE" -> "本机无法验证已登记的停止凭据，不会降级领用任务。请核对设备绑定。"
@@ -354,6 +354,7 @@ internal fun cloudError(code: String): String = when (code) {
     "MIKA_PAUSED" -> "Mika 已暂停，未提交新任务。"
     "NO_CLOUD_WORKFLOW", "GOAL_SCOPE_UNSUPPORTED" -> "当前不能安全执行这项需求，请具体说明要查询的应用和内容。"
     "SUBMIT_IN_PROGRESS" -> "已在提交，请勿重复操作。"
+    "CUSTOM_REVIEW" -> "自定义接口未接受本次任务。"
     "INVALID_GOAL" -> "请输入不超过 ${CloudApi.MAX_INTENT} 字的明确要求。"
     "RECEIPT_UNAVAILABLE" -> "提交后未取得有效回执，尚不能确认任务状态。"
     "TASK_NOT_ACTIVE" -> "任务已不在运行，请刷新回执。"

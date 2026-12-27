@@ -51,13 +51,18 @@ internal fun IslandEditor(
         next -> "加入队列"
         else -> "发送转向"
     }
-    var draft by remember { mutableStateOf(TextFieldValue()) }
+    val shared by tools.sharedDraft.collectAsState()
+    var draft by remember { mutableStateOf(TextFieldValue(shared, TextRange(shared.length))) }
     var notice by remember { mutableStateOf("") }
     val keyboard = LocalSoftwareKeyboardController.current
     val focus = remember { FocusRequester() }
+    LaunchedEffect(shared) {
+        if (draft.text != shared) draft = TextFieldValue(shared, TextRange(shared.length))
+    }
     fun insert(text: String) {
         val combined = listOf(draft.text.trimEnd(), text).filter(String::isNotBlank).joinToString("，")
         draft = TextFieldValue(combined, TextRange(combined.length))
+        tools.updateSharedDraft(combined)
         notice = ""
         focus.requestFocus()
     }
@@ -65,6 +70,7 @@ internal fun IslandEditor(
         val text = draft.text.trim()
         if (!tools.listening && CloudApi.validIntent(text) &&
             (if (next) onQueue?.invoke(text) == true else onSend(text))) {
+            tools.clearSharedDraft()
             keyboard?.hide()
         } else {
             notice = if (next) "未排入，请检查队列或当前任务状态。" else "未发送，请检查文字或当前任务状态。"
@@ -87,7 +93,7 @@ internal fun IslandEditor(
     )), shape).border(1.dp, IslandInk.blue.copy(.48f), shape).padding(8.dp)) {
         BasicTextField(
             value = draft,
-            onValueChange = { draft = it; notice = "" },
+            onValueChange = { draft = it; tools.updateSharedDraft(it.text); notice = "" },
             modifier = Modifier.fillMaxWidth().focusRequester(focus)
                 .semantics { contentDescription = hint }.padding(4.dp),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),

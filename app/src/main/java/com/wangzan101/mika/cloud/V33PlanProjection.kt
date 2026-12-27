@@ -22,6 +22,7 @@ internal class V33Observation(
         if (rawJpeg != null) leaseValid()
         else capture?.let { V33Visual.current(service, it, leaseValid) } ?: false
     fun jpeg(): String? = (rawJpeg ?: capture?.image)?.takeIf { hasImage }?.let { Base64.encodeToString(it, Base64.NO_WRAP) }
+        ?.also { if (rawJpeg != null) IconCenter.remember(frame, it) }
 
     override fun close() {
         capture?.close()
@@ -55,8 +56,42 @@ internal object V33PlanProjection {
 
     /** A text-only retry may reference the same OCR prefix, never the unknown icons.
      * Keep the frame id/receipt identical; do not re-number any target. */
+    /** Relay rejects OcrText on a non-visual L1 offer. Keep those boxes for local
+     * taps, but never put them on a request that has no screenshot. */
+    fun withoutOrphanOcr(frame: PlanFrame): PlanFrame {
+        if (frame.items.none { it.role == "OcrText" }) return frame
+        val retained = frame.items.filter { it.role != "OcrText" }
+        return PlanFrame(
+            frame.pkg, frame.version, frame.stamp, frame.window, frame.generation,
+            retained, frame.id, frame.foreground, frame.nodeCount, frame.visualGate, frame.region,
+            frame.nativeSource, frame.localTitleDigest, frame.loadingIndicator, frame.boundDisplay,
+            frame.nativeTaps, frame.geometry, frame.supportsMultiTouch, visualColors = frame.visualColors,
+        )
+    }
+
+    /** Relay accepts only refs matching e[0-9]{1,4}. Island OCR must be remapped
+     * onto unused e-refs before any cloud offer, including a later native merge. */
+    fun attachIslandOcr(native: List<PlanControl>, ocr: List<PlanControl>): List<PlanControl> {
+        if (ocr.isEmpty()) return native
+        val used = native.map { it.ref }.toMutableSet()
+        var next = 1
+        fun nextRef(): String {
+            while (!used.add("e$next")) next++
+            val ref = "e$next"
+            next++
+            return ref
+        }
+        // Both recognizers may return the same word at exactly the same bounds.
+        // Keep separate controls at different positions, including repeated labels.
+        val occupied = native.filter { it.role == "OcrText" }.map { it.text to it.bounds1000 }.toMutableSet()
+        val attached = ocr.filter { occupied.add(it.text to it.bounds1000) }.map { item ->
+            item.copy(ref = nextRef(), role = "OcrText", clickable = true, scrollable = true)
+        }
+        return (native + attached).take(80)
+    }
+
     fun textOnly(frame: PlanFrame): PlanFrame {
-        if (frame.items.none { it.glyph != null }) return frame
+        if (frame.items.none { it.glyph != null }) return withoutOrphanOcr(frame)
         val retained = frame.items.takeWhile { it.glyph == null }
         if (frame.region == null || retained.isEmpty() ||
             retained.any { it.role != "OcrText" || it.text.isBlank() } ||
@@ -64,7 +99,7 @@ internal object V33PlanProjection {
             throw PlanHalt("NO_SAFE_SURFACE", "当前图片通道不可用，屏幕上没有可复核的文字目标。", "HELD")
         return PlanFrame(frame.pkg, frame.version, frame.stamp, frame.window, frame.generation,
             retained, frame.id, frame.foreground, frame.nodeCount, frame.visualGate, frame.region,
-            frame.nativeSource, frame.localTitleDigest)
+            frame.nativeSource, frame.localTitleDigest, visualColors = frame.visualColors)
     }
 
     fun project(native: PlanFrame, result: V33Visual.Result): PlanFrame? {

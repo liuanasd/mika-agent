@@ -10,6 +10,71 @@ internal object SecondaryPolicy {
                   paused: Boolean, rooted: Boolean, uid: Int?, unlocked: Boolean): Boolean =
         enabled && sdk >= 34 && hasIsland && pairedOrShizuku && !paused && !rooted && uid == 2000 && unlocked
 
+    /** STEAL_TOP_FOCUS_DISABLED keeps global focus on the main display, so a bound
+     * secondary window may be neither globally focused nor active. Accept that sole
+     * window unless another window on the same display already holds focus. */
+    fun secondaryWindowAdmissible(focused: Boolean, active: Boolean, displayHasFocusedWindow: Boolean): Boolean =
+        focused || active || !displayHasFocusedWindow
+
+    /** Some OEMs report a fullscreen VirtualDisplay window in a shifted screen
+     * space. Size must still match the secondary output; a smaller dialog does not. */
+    fun secondaryWindowFillsDisplay(left: Int, top: Int, right: Int, bottom: Int, width: Int, height: Int): Boolean =
+        width > 0 && height > 0 && right - left == width && bottom - top == height
+
+    /** Portrait islands letterbox landscape games into a thin strip. Swap the
+     * already-scaled island edges so those activities can fill the secondary display. */
+    fun islandOutputSize(width: Int, height: Int, landscape: Boolean): Pair<Int, Int> {
+        if (width <= 0 || height <= 0) return width to height
+        val short = minOf(width, height)
+        val long = maxOf(width, height)
+        return if (landscape) long to short else short to long
+    }
+
+    /** Landscape games may report swapped or letterboxed bounds on a portrait island.
+     * Size must still cover the secondary output; a smaller dialog does not. */
+    fun secondaryWindowCoversDisplay(left: Int, top: Int, right: Int, bottom: Int, width: Int, height: Int): Boolean {
+        if (secondaryWindowFillsDisplay(left, top, right, bottom, width, height)) return true
+        if (secondaryWindowFillsDisplay(left, top, right, bottom, height, width)) return true
+        val winW = right - left
+        val winH = bottom - top
+        if (winW <= 0 || winH <= 0 || width <= 0 || height <= 0) return false
+        val coveredW = minOf(right, width) - maxOf(left, 0)
+        val coveredH = minOf(bottom, height) - maxOf(top, 0)
+        if (coveredW <= 0 || coveredH <= 0) {
+            // Shifted OEM origins still count when the reported size covers the island.
+            return winW >= width && winH >= height || winW >= height && winH >= width
+        }
+        val displayArea = width.toLong() * height
+        return coveredW.toLong() * coveredH * 100 >= displayArea * 85
+    }
+
+    /** A landscape game on a portrait island reports a wide, short strip. */
+    fun landscapeLetterboxed(winW: Int, winH: Int, displayW: Int, displayH: Int): Boolean {
+        if (winW <= 0 || winH <= 0 || displayW <= 0 || displayH <= 0) return false
+        if (displayW >= displayH) return false
+        return winW > winH && winW * 100 >= displayW * 85 && winH * 100 < displayH * 50
+    }
+
+    /** Island overlay, IME, or empty Display 0 focus must not drop a bound game.
+     * A focused application window on the main display still counts as primary. */
+    fun islandKeepsPrimaryFocus(applicationWindowFocused: Boolean, anyWindowFocused: Boolean): Boolean {
+        if (applicationWindowFocused) return true
+        if (!anyWindowFocused) return true
+        // Overlay / IME / system chrome holding Display 0 focus is not a takeover.
+        return !applicationWindowFocused && anyWindowFocused
+    }
+
+    /** Main-display games can rotate faster than accessibility focus. Accept the
+     * remaining application window when it still occupies the visible panel. */
+    fun mainWindowCoversDisplay(left: Int, top: Int, right: Int, bottom: Int, width: Int, height: Int): Boolean {
+        if (width <= 0 || height <= 0) return false
+        val coveredW = minOf(right, width) - maxOf(left, 0)
+        val coveredH = minOf(bottom, height) - maxOf(top, 0)
+        if (coveredW <= 0 || coveredH <= 0) return false
+        val displayArea = width.toLong() * height
+        return coveredW.toLong() * coveredH * 100 >= displayArea * 40
+    }
+
     // This is a budget for the local preview, not an assertion about panel speed.
     fun previewHz(expanded: Boolean, recentAction: Boolean, constrained: Boolean): Int {
         val workload = when {

@@ -27,8 +27,24 @@ internal class V2PlanRecovery(
     companion object {
         // Controller and Relay independently cap the entire transcript at 3072 code points.
         const val MAX_REVISIONS = 3072
+        const val PRE_ACTION_UPSTREAM_OUTAGE_LIMIT = 4
         private const val SESSION_MS = 8 * 60 * 60_000L
         private const val RENEW_LEAD_MS = 32 * 60_000L
+
+        internal fun isUpstreamModelOutage(e: Exception): Boolean =
+            e is CloudHttpError && (
+                (e.status == 503 || e.status == 502) &&
+                    e.code in setOf("MODEL_UPSTREAM_UNAVAILABLE", "MODEL_UNAVAILABLE") ||
+                    e.status == 504 && e.code == "MODEL_UPSTREAM_TIMEOUT"
+                )
+
+        /** Fast-fail bounded outage before any device action was issued so the user isn't stuck 4+ min in silent retry. */
+        internal fun shouldFastFailPreActionUpstream(
+            consecutiveUpstreamOutages: Int,
+            step: Int,
+            issued: Boolean,
+            touched: Boolean,
+        ): Boolean = step == 1 && !issued && !touched && consecutiveUpstreamOutages >= PRE_ACTION_UPSTREAM_OUTAGE_LIMIT
     }
 
     // Local monotonic watchdog, never compared with Relay wall time. A fresh
@@ -77,6 +93,14 @@ internal class V2PlanRecovery(
         return revised
     }
 
+    /** Restore a locally persisted checkpoint. This is not a grant to replay actions. */
+    fun restoreLocal(savedCheckpoint: String, savedRevision: Int, savedStep: Int) {
+        if (savedCheckpoint.isEmpty() || !Regex("cp_[a-f0-9]{32}").matches(savedCheckpoint)) return
+        checkpoint = savedCheckpoint
+        revision = savedRevision.coerceAtLeast(1)
+        acceptedStep = savedStep.coerceAtLeast(0)
+    }
+
     fun progressed() { retry = 0 }
 
     internal fun recoverable(e: Exception): Boolean = when (e) {
@@ -109,7 +133,7 @@ internal class V2PlanRecovery(
             val value = try {
                 api.planStatusV2(task)
             } catch (e: Exception) {
-                if (e is CloudHttpError && e.status == 404 && checkpoint.isEmpty())
+                if (e is CloudHttpError && e.status == 404 && e.code == "TASK_NOT_FOUND" && checkpoint.isEmpty() && acceptedStep == 0)
                     return Status(1, "NEW", "RUNNING", false, 0)
                 if (!recoverable(e)) throw e
                 update()
@@ -126,5 +150,34 @@ internal class V2PlanRecovery(
             return Status(index, mode, state, revised, wait.coerceIn(0, 75_000))
         }
         throw PlanHalt("SESSION_CHANGED", "任务已停止或已过期。")
+    }
+}
+
+/** One execute call only. Explicit resume starts a new observation window. */
+internal class V2ProgressCounter {
+    private var app = ""
+    private var unchanged = 0
+    private var pending = -1
+    private var errors = 0
+
+    fun unchangedNavigation(pkg: String, action: String, result: String): Boolean {
+        if (pkg != app || action !in setOf("home", "back", "open_app") || result != "NO_CHANGE") {
+            unchanged = 0
+        }
+        app = pkg
+        if (action in setOf("home", "back", "open_app") && result == "NO_CHANGE") unchanged++
+        return unchanged >= 4
+    }
+
+    fun replyReceived() { errors = 0 }
+
+    fun invalidPlan(step: Int, code: String): Boolean {
+        if (step != pending) errors = 0
+        pending = step
+        if (code != "MODEL_EMPTY_OUTPUT" && code != "INVALID_PLAN_REPLY") {
+            errors = 0
+            return false
+        }
+        return ++errors >= 6
     }
 }

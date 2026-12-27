@@ -1,8 +1,11 @@
 package com.wangzan101.mika.capsule
 
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import android.view.View
+import android.widget.FrameLayout
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -74,6 +77,10 @@ private class PreviewBinding : SurfaceHolder.Callback {
 internal fun SecondaryPreviewPanel(
     motion: State<Float>?,
     onSwitchToMain: () -> Unit = { SecondarySession.requestPrimary() },
+    autoOpen: Boolean = false,
+    onTakeOver: () -> Unit = {},
+    onHandBack: () -> Unit = {},
+    takenOver: Boolean = false,
 ) {
     val active by SecondarySession.active.collectAsState()
     if (!active) return
@@ -81,7 +88,7 @@ internal fun SecondaryPreviewPanel(
     val glowDisplay by ControlBorder.edgeGlowRegistry().activeDisplay.collectAsState()
     // Drive preview from SecondarySession.activeDisplayId (works in Zero-A11y Shell mode too).
     val rim = (secondaryDisplay ?: glowDisplay)?.takeIf { it > 0 } ?: return
-    var binding by remember(rim) { mutableStateOf<PreviewBinding?>(null) }
+    var binding by remember(rim, autoOpen) { mutableStateOf(if (autoOpen) PreviewBinding() else null) }
     val preview = binding
     val reduced = MikaTheme.reduceMotion
     val container = Modifier.fillMaxWidth()
@@ -89,7 +96,7 @@ internal fun SecondaryPreviewPanel(
         if (preview != null) {
             DisposableEffect(preview) { onDispose { preview.close() } }
             val shape = RoundedCornerShape(14.dp)
-            Box(Modifier.fillMaxWidth().height(248.dp).clip(shape).drawWithContent {
+            Box(Modifier.fillMaxWidth().height(168.dp).clip(shape).drawWithContent {
                 drawContent()
                 val glowOn = active || ControlBorder.edgeGlowRegistry().isGlowActive(rim)
                 if (!glowOn) return@drawWithContent
@@ -102,14 +109,43 @@ internal fun SecondaryPreviewPanel(
                     drawRoundRect(line, cornerRadius = CornerRadius(radius), style = Stroke(stroke))
                 }
             }) {
-                AndroidView(factory = { ctx ->
-                    SurfaceView(ctx).apply {
-                        setSecure(true)
-                        isFocusable = false
-                        isClickable = false
-                        holder.addCallback(preview)
-                    }
-                }, modifier = Modifier.fillMaxSize())
+                AndroidView(
+                    factory = { ctx ->
+                        FrameLayout(ctx).apply {
+                            val surface = SurfaceView(ctx).apply {
+                                setSecure(true)
+                                isFocusable = false
+                                isClickable = false
+                                holder.addCallback(preview)
+                            }
+                            val catcher = View(ctx).apply {
+                                tag = PREVIEW_CATCHER
+                                isClickable = true
+                                isFocusable = false
+                                contentDescription = "副屏预览，点按接管"
+                            }
+                            addView(surface, FrameLayout.LayoutParams(
+                                FrameLayout.LayoutParams.MATCH_PARENT,
+                                FrameLayout.LayoutParams.MATCH_PARENT,
+                            ))
+                            addView(catcher, FrameLayout.LayoutParams(
+                                FrameLayout.LayoutParams.MATCH_PARENT,
+                                FrameLayout.LayoutParams.MATCH_PARENT,
+                            ))
+                        }
+                    },
+                    update = { root ->
+                        val catcher = root.findViewWithTag<View>(PREVIEW_CATCHER) ?: return@AndroidView
+                        catcher.setOnTouchListener { view, event ->
+                            if (event.actionMasked != MotionEvent.ACTION_UP) return@setOnTouchListener true
+                            handlePreviewTap(
+                                event.x, event.y, view.width, view.height, takenOver, onTakeOver,
+                            )
+                            true
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
         Row(Modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -121,10 +157,36 @@ internal fun SecondaryPreviewPanel(
                     else { preview.close(); binding = null }
                 }.padding(horizontal = 9.dp, vertical = 9.dp),
                 color = IslandInk.cyan, fontSize = 13.sp)
+            if (preview != null && !takenOver) {
+                Text("接管", Modifier.clickable { onTakeOver() }
+                    .padding(horizontal = 9.dp, vertical = 9.dp), color = IslandInk.mint, fontSize = 13.sp)
+            }
+            if (takenOver) {
+                Text("交还", Modifier.clickable { onHandBack() }
+                    .padding(horizontal = 9.dp, vertical = 9.dp), color = IslandInk.mint, fontSize = 13.sp)
+            }
             Text("切到主屏", Modifier.clickable { onSwitchToMain() }
                 .padding(horizontal = 9.dp, vertical = 9.dp), color = IslandInk.white, fontSize = 13.sp)
         }
     }
+}
+
+private const val PREVIEW_CATCHER = "mika-preview-catcher"
+
+internal fun handlePreviewTap(
+    viewX: Float,
+    viewY: Float,
+    viewW: Int,
+    viewH: Int,
+    takenOver: Boolean,
+    onTakeOver: () -> Unit,
+): Boolean {
+    val bounds = SecondarySession.previewBounds() ?: return false
+    if (!takenOver) onTakeOver()
+    val mapped = SecondarySession.mapPreviewPoint(
+        viewX, viewY, viewW, viewH, bounds.width(), bounds.height(),
+    ) ?: return false
+    return SecondarySession.tapPreview(mapped.first, mapped.second)
 }
 
 /** v4.4 C07-2: deterministic preview lifecycle. Default hidden (zero copy / zero

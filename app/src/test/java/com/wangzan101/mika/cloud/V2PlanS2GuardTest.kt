@@ -9,7 +9,6 @@ import com.wangzan101.mika.core.screen.uistate.UiElement
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -22,22 +21,20 @@ class V2PlanS2GuardTest {
         hint = "", checked = null, search = false, path = "r/1", protectedParent = false, actionLabel = "",
     )
 
-    private fun assertHeld(label: String, action: IrrevAction) {
+    private fun assertEffect(label: String, action: IrrevAction) {
         val item = button(label)
         assertEquals(action, IrreversibleDetector.matchName(label))
-        // V2PlanEngine calls this guard before the native preflight and handoff.
-        val halt = assertThrows(PlanHalt::class.java) { PlanPrivacy.guard(goal, item, null) }
-        assertEquals("FINANCIAL_ACTION", halt.reason)
-        assertEquals("HELD", halt.verdict)
+        // Effect classification is required for receipt recovery, independent of review.
+        assertTrue(PlanPrivacy.guard(goal, item, null))
     }
 
-    @Test fun paymentTargetIsHeldBeforeHandoff() {
-        assertHeld("确认支付", IrrevAction.pay)
+    @Test fun paymentIsAnEffectWithoutABuiltInVeto() {
+        assertEffect("确认支付", IrrevAction.pay)
     }
 
-    @Test fun orderAndCheckoutTargetsAreHeldBeforeHandoff() {
-        assertHeld("提交订单", IrrevAction.order)
-        assertHeld("去结算", IrrevAction.order)
+    @Test fun orderAndCheckoutRemainTrackedEffects() {
+        assertEffect("提交订单", IrrevAction.order)
+        assertEffect("去结算", IrrevAction.order)
     }
 
     @Test fun captureGateStopsPaymentScreenEvenWithoutAnActionProposal() {

@@ -1,5 +1,6 @@
 package com.wangzan101.mika
 
+import com.wangzan101.mika.capsule.handlePreviewTap
 import com.wangzan101.mika.cloud.DisplaySwitchPolicy
 import com.wangzan101.mika.cloud.FrameGeometry
 import com.wangzan101.mika.cloud.PlanFrame
@@ -165,12 +166,53 @@ class ExecutionAccuracyStage3Test {
         assertFalse(ok4)
         assertTrue(err4.isNotBlank())
 
+        // Main-screen success is the original task residing on Display 0, even if Mika is still top.
+        assertTrue(DisplaySwitchPolicy.taskResidesOnMain(42, 0, "com.example.app", "com.example.app"))
+        assertFalse(DisplaySwitchPolicy.taskResidesOnMain(42, 3, "com.example.app", "com.example.app"))
+        assertFalse(DisplaySwitchPolicy.taskResidesOnMain(42, 0, "com.wangzan101.mika", "com.example.app"))
+        assertFalse(DisplaySwitchPolicy.taskResidesOnMain(-1, 0, "com.example.app", "com.example.app"))
+        // A bound Settings task can show an OEM page whose top package is not Settings.
+        assertTrue(DisplaySwitchPolicy.taskOwnedByTarget("com.iqoo.powersaving", "com.android.settings", boundTask = true))
+        assertFalse(DisplaySwitchPolicy.taskOwnedByTarget("com.iqoo.powersaving", "com.android.settings", boundTask = false))
+        assertTrue(DisplaySwitchPolicy.taskResidesOnMain(42, 0, "com.iqoo.powersaving", "com.android.settings", boundTask = true))
+        assertFalse(DisplaySwitchPolicy.taskResidesOnMain(42, 0, "com.iqoo.powersaving", "com.android.settings"))
+
         // Secondary precheck errors
         assertNotNull(DisplaySwitchPolicy.evaluateSecondaryPrecheck(shellReady = false, sensitiveBlocked = false, supported = true, alreadySwitching = false))
         assertNotNull(DisplaySwitchPolicy.evaluateSecondaryPrecheck(shellReady = true, sensitiveBlocked = true, supported = true, alreadySwitching = false))
         assertNotNull(DisplaySwitchPolicy.evaluateSecondaryPrecheck(shellReady = true, sensitiveBlocked = false, supported = false, alreadySwitching = false))
         assertNotNull(DisplaySwitchPolicy.evaluateSecondaryPrecheck(shellReady = true, sensitiveBlocked = false, supported = true, alreadySwitching = true))
         assertNull(DisplaySwitchPolicy.evaluateSecondaryPrecheck(shellReady = true, sensitiveBlocked = false, supported = true, alreadySwitching = false))
+
+        // Switch-back must reuse the homepage task that was handed to Display 0,
+        // even if another leftover task of the same package is currently top.
+        assertEquals(
+            1249,
+            DisplaySwitchPolicy.chooseSecondaryTask(
+                rememberedTask = 1249, rememberedPkg = "com.android.settings",
+                topMainTask = 1242, topMainPkg = "com.android.settings",
+                foundTask = 1242, foundDisplay = 0,
+                expectedPkg = "com.android.settings", secondaryDisplay = 59,
+            ),
+        )
+        assertEquals(
+            1242,
+            DisplaySwitchPolicy.chooseSecondaryTask(
+                rememberedTask = -1, rememberedPkg = null,
+                topMainTask = 1242, topMainPkg = "com.android.settings",
+                foundTask = 1249, foundDisplay = 0,
+                expectedPkg = "com.android.settings", secondaryDisplay = 59,
+            ),
+        )
+        assertEquals(
+            -1,
+            DisplaySwitchPolicy.chooseSecondaryTask(
+                rememberedTask = -1, rememberedPkg = null,
+                topMainTask = 8, topMainPkg = "com.wangzan101.mika",
+                foundTask = -1, foundDisplay = -1,
+                expectedPkg = "com.android.settings", secondaryDisplay = 59,
+            ),
+        )
 
         // Visible StateFlow updates for UI (no silent drop before engine init or on failure)
         SecondarySession.reportPendingSwitch(toSecondary = true)
@@ -182,5 +224,17 @@ class ExecutionAccuracyStage3Test {
         )
         SecondarySession.clearSwitchState()
         assertEquals(SecondarySession.DisplaySwitchState.Idle, SecondarySession.switchState.value)
+
+        val mapped = SecondarySession.mapPreviewPoint(50f, 25f, 100, 50, 200, 100)
+        assertEquals(100, mapped!!.first)
+        assertEquals(50, mapped.second)
+        assertTrue(SecondarySession.LOGIN_PREVIEW_HOLD.contains("副屏预览"))
+        assertTrue(SecondarySession.LOGIN_PREVIEW_HOLD.contains("切到主屏"))
+
+        var tookOver = false
+        assertFalse(handlePreviewTap(50f, 25f, 100, 50, takenOver = false) { tookOver = true })
+        assertFalse("preview tap without a bound secondary session must not pause", tookOver)
+        assertFalse(handlePreviewTap(50f, 25f, 0, 50, takenOver = false) { tookOver = true })
+        assertFalse("unmapped preview tap without a bound session must not pause", tookOver)
     }
 }

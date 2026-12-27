@@ -183,6 +183,9 @@ internal class CloudConversationEngine(
         val cleanWish = newWish.trim()
         val conv = get(conversationId) ?: return cleanWish
         if (conv.verifiedFacts.isEmpty()) return cleanWish
+        val launch = Regex("""(?i)^(?:(?:请|帮我)*(?:打开|启动)|(?:please\s+)?(?:open|launch)\s+)""")
+        val refersBack = Regex("""(?i)上次|刚才|之前|前面|刚刚|那个|这个|继续|上述|\b(it|that|same|previous|again)\b""")
+        if (launch.containsMatchIn(cleanWish) && !refersBack.containsMatchIn(cleanWish)) return cleanWish
         val prefix = "沿用本会话已核实事实：" + conv.verifiedFacts.takeLast(3).joinToString("；") + "。新要求："
         val candidate = prefix + cleanWish
         return if (candidate.codePointCount(0, candidate.length) <= maxCodePoints && PlanPrivacy.validGoal(candidate)) {

@@ -277,10 +277,12 @@ func recentVisualSecuritySignal(t *planV2Trace) bool {
 
 // unattendedAutoRecover provides a bounded, action-validated breakout ladder for pure
 // navigation stalls on durable/multi-step runs:
-//   L1:  swipe("up") to advance past stuck cards/items
-//   L2:  back to leave a dead-end detail/popup screen
-//   L3a: home (when foreground is already targetPkg, so Android's same-pkg open_app guard won't skip)
-//   L3b: open_app(targetPkg) to relaunch the target app cleanly from launcher
+//
+//	L1:  swipe("up") to advance past stuck cards/items
+//	L2:  back to leave a dead-end detail/popup screen
+//	L3a: home (when foreground is already targetPkg, so Android's same-pkg open_app guard won't skip)
+//	L3b: open_app(targetPkg) to relaunch the target app cleanly from launcher
+//
 // NEVER overrides risk-control, login-gate, S1/S2/S3, or explicit human-confirmation holds.
 func (c *controlPlane) unattendedAutoRecover(in *planV2Input, run *planV2Run, trigger string) (planV2Action, bool) {
 	if in == nil || run == nil || planV2Dashboard(in.Package) {
@@ -670,11 +672,16 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 			}
 		}
 		physical := spec
+		imageBudget := imageBudgets[imageBudgetIdx]
 		var groundedFrame *planV2Input
 		if usingImage {
 			groundedFrame = run.Offered
 			prof := vision[0]
-			budget := imageBudgets[imageBudgetIdx]
+			budget := imageBudget
+			if spec.emptyRetry {
+				// Keep the current frame and text history, drop stale pixels on recovery.
+				budget = 1
+			}
 			cached := c.visionCache().Recent(in.TaskID, visionCacheMaxPerTask, in.Step-1)
 			sysMsg := spec.planV2System(planV2GrammarWithSyntax(groundedFrame, run.Trace, planV36VisionSyntax, spec.compact > 0, true))
 			currentUser := spec.Messages[len(spec.Messages)-1]
@@ -711,6 +718,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 				}
 				break
 			}
+			imageBudget = budget
 			physical = spec.withVisionMulti(prof, attachments)
 			physical.Messages = msgs
 			physical.MaxTokens = min(spec.MaxTokens, prof.outputFor(physical.outputTier), prof.window-planV2InputTokensWithImages(msgs, len(attachments)))
@@ -720,7 +728,7 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		}
 		if len(physical.Messages) >= 2 {
 			log.Printf("plan_v2_multiturn task_id=%s step=%d model=%s messages=%d images=%d image_budget=%d input_tokens=%d max_tokens=%d",
-				in.TaskID, in.Step, physical.Model, len(physical.Messages), physical.visionFrameCount(), imageBudgets[imageBudgetIdx],
+				in.TaskID, in.Step, physical.Model, len(physical.Messages), physical.visionFrameCount(), imageBudget,
 				planV2InputTokensWithImages(physical.Messages, physical.visionFrameCount()), physical.MaxTokens)
 		}
 		response, err := c.upstream.chatPhoneStep(ctx, physical, callUntil)
@@ -968,16 +976,29 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 		if loadingScreen {
 			maxConsecutiveWaits++ // Allow one extra bounded wait while page actively displays a loading indicator.
 		}
-		if a.Type == "wait" && run.Trace.ConsecutiveWaits >= maxConsecutiveWaits {
-			// Enforce bounded consecutive waits in code, respecting live loading state.
+		atLimit := run.Trace.ConsecutiveWaits >= maxConsecutiveWaits
+		launch := len(run.Trace.Steps) - run.Trace.ConsecutiveWaits - 1
+		// A launch followed only by waits gives no evidence of a page to return to.
+		atEntry := atLimit && launch >= 0 && run.Trace.Steps[launch].ActionType == "open_app" &&
+			run.Trace.Steps[launch].Result == "APPLIED" && run.Trace.Steps[launch].AppPackage == in.Package
+		if atLimit && (a.Type == "wait" || (atEntry && a.Type == "back")) {
 			markDecision("wait_limit_rejected")
 			if canRetry && !loopRejected && c.upstream.waitPlanV2Retry(ctx, cutoff, round+1) {
 				loopRejected = true
 				run.Trace.reflectionAdvice = "已连续 wait 达上限，禁止继续 wait！请立即点击关闭/返回、滑动页面或换用其他入口。"
+				if atEntry {
+					run.Trace.reflectionAdvice = "打开应用后连续等待，尚未进入子页面。请根据当前画面选择可见入口，不要再等待或按系统返回键。没有可用入口时说明卡点并请求接管。"
+				}
 				if e := planV2BuildContext(&spec, in, run); e != nil {
 					return empty, e
 				}
 				continue
+			}
+			if atEntry {
+				if !slices.Contains(in.Capabilities, "fail") {
+					return empty, planV2Error{422, "CAPABILITY_NOT_OFFERED"}
+				}
+				return planV2Action{Type: "fail", Reason: "STALL_NEED_HUMAN", summary: "应用打开后连续等待仍未找到入口，请接管或补充下一步。", progressNote: run.Trace.ProgressNote}, nil
 			}
 			if slices.Contains(in.Capabilities, "back") && !planV2Dashboard(in.Package) {
 				return planV2Action{
@@ -1014,6 +1035,9 @@ func (c *controlPlane) proposeV2(ctx context.Context, r *http.Request, id contro
 					return empty, e
 				}
 				continue
+			}
+			if loopReason == "unchanged_page_repeat_tap" {
+				return empty, planV2Error{422, "MODEL_PROPOSAL_REJECTED"}
 			}
 			// Safe server-side breakout fallback: if swipe is offered and planner still refuses
 			// to stop tapping the exact dead coordinate, force an upward swipe to break the loop.
@@ -1448,7 +1472,7 @@ func parsePlanV2ActionForFrame(raw string, frame *planV2Input) (planV2Action, er
 			return a, errGeneralAction
 		}
 	case "input_text":
-		if ((a.Ref == "" && (!fullGestures || a.X == nil)) || a.Text == "" || a.Package != "" || a.Direction != "" || hasPoint2 || len(a.Strokes) > 0) {
+		if (a.Ref == "" && (!fullGestures || a.X == nil)) || a.Text == "" || a.Package != "" || a.Direction != "" || hasPoint2 || len(a.Strokes) > 0 {
 			return a, errGeneralAction
 		}
 	case "finish":

@@ -114,6 +114,8 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
     val plan = phase?.takeIf { devicePlanner && it.scope == consentScope }
     val planBusy = plan?.let { it.running || it.held || it.state == "STOPPING" } == true
     val recentPlans by controller.history.collectAsState()
+    val recoverable by controller.recoverableTask.collectAsState()
+    val recoverableOffline by controller.recoverableOffline.collectAsState()
     val boundHistory = recentPlans.filter { it.scope == consentScope }
     val current = if (plan == null || planBusy) plan else boundHistory.firstOrNull { it.taskId == plan.taskId } ?: plan
     val recent = (listOfNotNull(current) + boundHistory).distinctBy { it.taskId }
@@ -342,7 +344,7 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
         if (pending || answering || planBusy || consentScope != app.cloud.consentScope) return
         if (device == null) { access = true; return }
         if (state.accountReachable != true) { notice = "云端暂时不可用，请稍后重试。"; return }
-        if (!PlanPrivacy.validGoal(text)) { notice = "请不要发送密码、验证码或其他私密信息。"; return }
+        if (!CloudApi.validIntent(text)) { notice = "请输入明确要求。"; return }
         if (text.codePointCount(0, text.length) > 512) { notice = "请把这条消息精简到 512 字以内。"; return }
         val submission = selected
         val owner = consentScope
@@ -390,7 +392,13 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                 } else {
                     dialogue = original
                     hiddenId = originalHidden
-                    notice = "暂时没有取得答复，未在手机上执行操作。"
+                    notice = when (app.cloud.lastConverseErrorCode) {
+                        "CONVERSATION_UNAVAILABLE", "MODEL_UPSTREAM_UNAVAILABLE", "MODEL_UNAVAILABLE" ->
+                            "云端对话服务暂时不可用（${app.cloud.lastConverseHttpStatus.takeIf { it > 0 } ?: 502}），请稍后再试，未在手机上执行操作。"
+                        "MODEL_UPSTREAM_RATE_LIMITED" ->
+                            "云端模型暂时限流，请稍后再试，未在手机上执行操作。"
+                        else -> "暂时没有取得答复，未在手机上执行操作。"
+                    }
                 }
             } finally {
                 answering = false
@@ -748,9 +756,52 @@ internal fun MikaTaskDashboard(app: MikaApp, onRun: (String) -> Unit) {
                     }, enabled = !pending) { Text("停止") }
                 }
             }
+            // Recoverable interrupted task (process death / crash recovery using original task_id).
+            recoverable?.takeIf { !planBusy && !busy && it.scope == consentScope }?.let { rec ->
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)
+                    .clip(CardShape).background(Tint).padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    val subTotal = rec.subgoalItems.size.takeIf { it > 0 } ?: rec.subgoals.size
+                    val subDone = rec.subgoalItems.count { it.state == SubgoalState.VERIFIED }.takeIf { rec.subgoalItems.isNotEmpty() } ?: rec.completedSubgoals
+                    Text(
+                        when {
+                            rec.uncertainEffect -> "发现待核实中断任务（禁止自动重放写操作）"
+                            recoverableOffline -> "发现中断任务（云端暂不可达，待联网核对进度）"
+                            else -> "发现可续做的中断任务（复用原任务 ID）"
+                        },
+                        color = Ink, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+                    )
+                    Text(rec.goal.take(64), color = Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Text("ID：${rec.taskId} · 步骤 ${rec.acceptedStep}" +
+                        if (subTotal > 1) " · 子目标 $subDone/$subTotal" else "", color = Muted, fontSize = 11.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!rec.uncertainEffect && !recoverableOffline) {
+                            TextButton(onClick = {
+                                if (!pending) {
+                                    pending = true; notice = null
+                                    scope.launch {
+                                        try {
+                                            val err = app.cloud.resumeRecoverablePlan(selected)
+                                            if (err != null) notice = cloudError(err)
+                                        } finally { pending = false }
+                                    }
+                                }
+                            }, enabled = !pending) { Text("继续原任务") }
+                        }
+                        TextButton(onClick = {
+                            if (!pending) {
+                                pending = true; notice = null
+                                scope.launch {
+                                    try { app.cloud.endRecoverablePlan() } finally { pending = false }
+                                }
+                            }
+                        }, enabled = !pending) { Text("结束任务") }
+                    }
+                }
+            }
             // DEVICE_BUSY conflict: the cloud names a residual lock for this device while nothing
             // runs here. Cancellation releases the lock, not a grant to submit another task.
-            state.residualTask?.takeIf { !planBusy && !busy }?.let { residual ->
+            state.residualTask?.takeIf { !planBusy && !busy && it.taskId != recoverable?.taskId }?.let { residual ->
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text("本机有云端残留任务（${userStatus(residual.status)}）。操作结果待核实，结束任务不会自动重试。",

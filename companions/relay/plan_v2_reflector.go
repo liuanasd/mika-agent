@@ -54,6 +54,10 @@ func detectReflectionTrigger(t *planV2Trace) reflectionTrigger {
 	if last.ActionType == "tap" && last.HasTapXY {
 		for i := len(t.Steps) - 2; i >= start; i-- {
 			prev := t.Steps[i]
+			if prev.AppPackage != last.AppPackage ||
+				(last.PageAnchor != "" && prev.PageAnchor != "" && last.PageAnchor != prev.PageAnchor) {
+				break
+			}
 			if prev.ActionType == "swipe" || prev.ActionType == "scroll" ||
 				prev.ActionType == "open_app" || prev.ActionType == "home" {
 				break
@@ -123,6 +127,16 @@ func actionTapCoords(a planV2Action, frame *planV2Input) (int, int, bool) {
 // isRepeatedLoopAction performs server-side hard rejection when reflection has
 // fired and the planner still tries to emit the exact same loop tap or failed action.
 func isRepeatedLoopAction(a planV2Action, frame *planV2Input, t *planV2Trace, trig reflectionTrigger) (bool, string) {
+	// Acknowledge a tap only once while the same app and page still show no progress.
+	if a.Type == "tap" && frame != nil && t != nil && t.Unchanged && t.ConsecutiveNoEffect > 0 && len(t.Steps) > 0 {
+		last := t.Steps[len(t.Steps)-1]
+		if last.ActionType == "tap" && last.HasTapXY && last.AppPackage == frame.Package &&
+			(last.Result == "APPLIED" || last.Result == "NO_CHANGE" && last.Reason == "NO_EFFECT") {
+			if x, y, ok := actionTapCoords(a, frame); ok && normPointDistance(x, y, last.TapX, last.TapY) < 12 {
+				return true, "unchanged_page_repeat_tap"
+			}
+		}
+	}
 	if !trig.Triggered {
 		return false, ""
 	}

@@ -45,6 +45,9 @@ internal class IslandTools(
     private val identity = app.cloud.screenIdentity()
     private val connection = service?.cloudConnection
     val plans get() = app.cloud.plans
+    val sharedDraft get() = app.cloud.inputCoordinator.draft
+    fun updateSharedDraft(text: String) = app.cloud.inputCoordinator.updateDraft(text)
+    fun clearSharedDraft() = app.cloud.inputCoordinator.clearDraft()
     val ready get() = plans.nextTaskReady
     var voiceEnabled by mutableStateOf(IslandPreferences.voiceEnabled(app))
         private set

@@ -19,13 +19,17 @@ class SafetyAndAntiBanTest {
     }
 
     @Test
-    fun defaultsKeepS1S2S3OffAndAntiBanOn() {
+    fun defaultV2ReviewAllowsEveryStageAndKeepsPacingIndependent() {
         val policy = SafetyPolicy()
-        assertFalse(policy.allowS1)
-        assertFalse(policy.allowS2)
-        assertFalse(policy.allowS3)
+        assertTrue(policy.allowAllSensitive)
         assertTrue(policy.antiBanEnabled)
-        assertEquals("默认全部关闭（严格保护）", policy.allowedSummary())
+        assertEquals("s1,s2,s3", policy.overrideHeaderValue())
+        for (point in com.wangzan101.mika.cloud.ReviewPoint.values()) {
+            assertTrue(com.wangzan101.mika.cloud.MikaSafety.permits(point, "支付、密码、验证码", "test", "tap", "进入战斗"))
+        }
+        val custom = com.wangzan101.mika.cloud.MikaSafetyReview { it.action != "test" }
+        assertFalse(custom.permits(com.wangzan101.mika.cloud.ReviewRequest(
+            com.wangzan101.mika.cloud.ReviewPoint.ACTION, "example", action = "test")))
     }
 
     @Test
@@ -35,7 +39,7 @@ class SafetyAndAntiBanTest {
         assertFalse(PlanPrivacy.hiddenId("com.hpbr.bosszhipin:id/tv_contact_name"))
         assertFalse(PlanPrivacy.protected("C++实习生 15000-20000 立即沟通 实名认证"))
         assertTrue(PlanPrivacy.safeLabel("C++开发实习生 150-200元/天 15000-20000 2026-12-14"))
-        // Real S1/S2 still strictly blocked by default:
+        // An explicitly supplied legacy profile still classifies these labels:
         assertTrue(PlanPrivacy.protected("请输入密码"))
         assertTrue(PlanPrivacy.protected("确认支付 199 元"))
         assertTrue(PlanPrivacy.protected("短信验证码"))

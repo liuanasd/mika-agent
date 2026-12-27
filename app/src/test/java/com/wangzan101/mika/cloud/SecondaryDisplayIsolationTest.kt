@@ -46,4 +46,60 @@ class SecondaryDisplayIsolationTest {
         assertFalse(uncertain.userMessage.contains("点继续"))
         held("FOCUS_UNCONFIRMED", SecondaryGuard.noFocus)
     }
+
+    @Test
+    fun acceptsUnfocusedSecondaryWindowWhenDisplayDidNotStealFocus() {
+        assertTrue(SecondaryPolicy.secondaryWindowAdmissible(focused = true, active = true, displayHasFocusedWindow = true))
+        assertTrue(SecondaryPolicy.secondaryWindowAdmissible(focused = false, active = true, displayHasFocusedWindow = false))
+        assertTrue(SecondaryPolicy.secondaryWindowAdmissible(focused = false, active = false, displayHasFocusedWindow = false))
+        assertFalse(SecondaryPolicy.secondaryWindowAdmissible(focused = false, active = false, displayHasFocusedWindow = true))
+    }
+
+    @Test
+    fun unfocusedSecondaryProofStaysAdmissibleWhenDisplayDidNotStealFocus() {
+        val admitted = SecondaryPolicy.secondaryWindowAdmissible(
+            focused = false, active = false, displayHasFocusedWindow = false)
+        assertTrue(admitted)
+        val proof = SecondaryPolicy.Proof(2, 7, 11, 19, admitted, true, true, true, true)
+        assertTrue(proof.admissible())
+        assertFalse(proof.copy(focused = false).admissible())
+    }
+
+    @Test
+    fun acceptsFullscreenSecondaryWindowEvenWhenOriginIsShifted() {
+        assertTrue(SecondaryPolicy.secondaryWindowFillsDisplay(0, 0, 648, 1440, 648, 1440))
+        assertTrue(SecondaryPolicy.secondaryWindowFillsDisplay(292, 0, 940, 1440, 648, 1440))
+        assertFalse(SecondaryPolicy.secondaryWindowFillsDisplay(292, 0, 900, 1440, 648, 1440))
+        assertFalse(SecondaryPolicy.secondaryWindowFillsDisplay(0, 0, 648, 1400, 648, 1440))
+        assertTrue(SecondaryPolicy.secondaryWindowCoversDisplay(0, 0, 1440, 648, 648, 1440))
+        assertTrue(SecondaryPolicy.secondaryWindowCoversDisplay(0, 0, 1080, 720, 1080, 720))
+        assertFalse(SecondaryPolicy.secondaryWindowCoversDisplay(80, 80, 400, 400, 648, 1440))
+        assertTrue(SecondaryPolicy.mainWindowCoversDisplay(0, 0, 3200, 1440, 1440, 3200))
+        assertFalse(SecondaryPolicy.mainWindowCoversDisplay(0, 0, 200, 200, 1440, 3200))
+        assertEquals(1440 to 648, SecondaryPolicy.islandOutputSize(648, 1440, landscape = true))
+        assertEquals(648 to 1440, SecondaryPolicy.islandOutputSize(648, 1440, landscape = false))
+        assertTrue(SecondaryPolicy.landscapeLetterboxed(648, 292, 648, 1440))
+        assertFalse(SecondaryPolicy.landscapeLetterboxed(648, 1440, 648, 1440))
+        assertFalse(SecondaryPolicy.landscapeLetterboxed(1440, 648, 1440, 648))
+        assertEquals(1440 to 648, SecondaryPolicy.islandOutputSize(648, 1440, landscape = true))
+    }
+
+    @Test
+    fun settingsMenuPasswordLabelDoesNotHoldSecondaryCapture() {
+        assertFalse(SecondaryTree.holdsSensitiveSurface(
+            challenge = false, sensitive = true, editable = false, focused = false,
+            password = false, nodeCount = 40))
+        assertTrue(SecondaryTree.holdsSensitiveSurface(
+            challenge = false, sensitive = true, editable = true, focused = false,
+            password = false, nodeCount = 40))
+        assertTrue(SecondaryTree.holdsSensitiveSurface(
+            challenge = false, sensitive = true, editable = false, focused = false,
+            password = false, nodeCount = 6))
+        assertTrue(SecondaryTree.holdsSensitiveSurface(
+            challenge = true, sensitive = false, editable = false, focused = false,
+            password = false, nodeCount = 40))
+        assertTrue(SecondaryTree.holdsSensitiveSurface(
+            challenge = false, sensitive = false, editable = false, focused = false,
+            password = true, nodeCount = 40))
+    }
 }

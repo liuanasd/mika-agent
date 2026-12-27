@@ -9,6 +9,18 @@ import org.junit.Test
 
 /** UI-independent protocol tests. No frame, model, network or device operation. */
 class V36VisualContractTest {
+    // These contract examples describe the optional legacy flags, not production defaults.
+    private val prior = com.wangzan101.mika.settings.SafetyPreferences.current()
+
+    @org.junit.Before fun selectLegacyProfile() {
+        com.wangzan101.mika.settings.SafetyPreferences.overrideForTest(
+            com.wangzan101.mika.settings.SafetyPolicy(false, false, false))
+    }
+
+    @org.junit.After fun restoreProfile() {
+        com.wangzan101.mika.settings.SafetyPreferences.overrideForTest(prior)
+    }
+
     private fun region(shape: V36Glyphs.Shape = V36Glyphs.Shape.RIGHT): PlanControl {
         val proof = V36Glyphs.Mark(shape, V36Glyphs.Box(112, 15, 32, 26), byteArrayOf(99))
         return PlanControl("e1", "", "", V36Glyphs.ROLE, true, false, true,

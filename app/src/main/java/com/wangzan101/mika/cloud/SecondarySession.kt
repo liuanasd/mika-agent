@@ -1,11 +1,13 @@
 package com.wangzan101.mika.cloud
 
 import android.app.KeyguardManager
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.IBinder
+import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.view.Display
 import android.view.Surface
@@ -29,6 +31,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -36,19 +39,66 @@ import java.util.concurrent.atomic.AtomicReference
 /** A single, revocable lease inside the existing one-engine task. No pairing, authorization,
  * command transport, credentials or launch component may come from the model. */
 internal class SecondarySession(
-    private val app: MikaApp, private val service: ScreenAccessibility?, private val taskId: String,
+    private val app: MikaApp, service: ScreenAccessibility?, private val taskId: String,
     private val current: () -> Boolean,
 ) {
+    @Volatile private var service: ScreenAccessibility? = service
+    internal fun rebindService(next: ScreenAccessibility?) {
+        if (next != null) service = next
+    }
     private data class Route(
         val helper: IMikaShell, val displayId: Int, val output: SecondaryOutput,
         val target: PlanApp, val task: Int,
     )
     private val route = AtomicReference<Route?>()
+    private data class PendingLink(val route: Route, val goal: String, val until: Long)
+    @Volatile private var pendingLink: PendingLink? = null
+
+    fun expectSystemLink(source: PlanApp?, goal: String, until: Long) {
+        val r = route.get()
+        pendingLink = if (r != null && r.target == source && r.target.systemApp)
+            PendingLink(r, goal, until) else null
+    }
+
+    // A system setting can open a platform-signed activity with no launcher.
+    // Only a visible, unprotected root may establish the new binding.
+    private fun followSystemLink(win: AccessibilityWindowInfo) {
+        val link = pendingLink ?: return
+        val r = link.route
+        if (route.get() !== r || revoked.get() || win.displayId != r.displayId ||
+            SystemClock.elapsedRealtime() >= link.until) return
+        val root = win.root ?: return
+        val pkg = root.packageName?.toString() ?: return
+        if (pkg == r.target.pkg || root.windowId != win.id || !primaryFocus()) return
+        runCatching {
+            if (!authorized(r.helper) || r.helper.topTaskId(r.displayId) != r.task ||
+                r.helper.displayOfTask(r.task) != r.displayId || r.helper.packageOfTask(r.task) != pkg ||
+                PlanApplications.sensitivePackage(app, pkg) || !app.appAccess.current().canShare(pkg)) return
+            val child = PlanApplications.linked(app, pkg, link.goal, null, r.target, null) ?: return
+            if (!systemLinkAllowed(r.target.systemApp, child.systemApp, r.target.signer, child.signer,
+                    link.until, SystemClock.elapsedRealtime())) return
+            val next = r.copy(target = child)
+            if (candidateWindow(next)?.id != win.id || !sameTask(next) ||
+                SecondaryTree.inspect(root, win.id, pkg) == SecondaryTree.Verdict.PROTECTED) return
+            if (pendingLink === link && !revoked.get() && route.compareAndSet(r, next)) {
+                generation.incrementAndGet()
+                pendingLink = null
+            }
+        }
+    }
+
+    private fun identityMatches(target: PlanApp): Boolean =
+        if (target.component.className.isEmpty())
+            PlanApplications.linked(app, target.pkg, "", target, null, null) == target
+        else PlanApplications.bind(app, target.pkg, target.label) == target
     private val generation = AtomicLong()
+    private val checkingLoss = AtomicBoolean()
     private val inspecting = SecondaryPolicy.InspectionGate()
     private val revoked = AtomicBoolean()
     private var primaryOnResume = false
     @Volatile var userPrefersMain: Boolean = false
+    @Volatile private var lastHandoffTask: Int = -1
+    @Volatile private var lastHandoffPkg: String? = null
     private val switching = AtomicBoolean(false)
     private var disconnect: Job? = null
     private val death = IBinder.DeathRecipient { handBack() }
@@ -59,10 +109,94 @@ internal class SecondarySession(
     fun currentBounds(): android.graphics.Rect? = route.get()?.output?.let { android.graphics.Rect(0, 0, it.width, it.height) }
     fun currentPackage(): String? = route.get()?.target?.pkg
     fun currentTask(): Int = route.get()?.task ?: -1
-    suspend fun captureCurrentJpeg(maxBytes: Int = VisualJpeg.MAX_BYTES, preferFresh: Boolean = true): ByteArray? =
-        route.get()?.output?.captureJpeg(maxBytes = maxBytes, preferFresh = preferFresh)
-    suspend fun captureCurrentResult(maxBytes: Int = VisualJpeg.MAX_BYTES, preferFresh: Boolean = true): SecondaryCaptureResult? =
-        route.get()?.output?.captureResult(maxBytes = maxBytes, preferFresh = preferFresh)
+    suspend fun captureCurrentJpeg(
+        maxBytes: Int = VisualJpeg.MAX_BYTES,
+        preferFresh: Boolean = true,
+        waitFreshMs: Long = 450L,
+    ): ByteArray? = route.get()?.output?.captureJpeg(
+        maxBytes = maxBytes, waitFreshMs = waitFreshMs, preferFresh = preferFresh)
+    fun markActionEnd(display: Int) {
+        route.get()?.takeIf { it.displayId == display }?.output?.markActionEnd()
+    }
+
+    /** User takeover on the expanded preview. Injects only into the bound secondary display. */
+    fun previewTap(x: Int, y: Int): Boolean {
+        val r = route.get() ?: return false
+        if (!current() || revoked.get() || r.displayId <= Display.DEFAULT_DISPLAY) return false
+        val bounds = currentBounds() ?: return false
+        if (x !in 0 until bounds.width() || y !in 0 until bounds.height()) return false
+        return runCatching { r.helper.injectTap(r.displayId, x, y) }.getOrDefault(false)
+    }
+
+    suspend fun captureCurrentResult(
+        maxBytes: Int = VisualJpeg.MAX_BYTES,
+        preferFresh: Boolean = true,
+        waitFreshMs: Long = 450L,
+    ): SecondaryCaptureResult? {
+        if (ensureLandscapeIsland()) delay(700L)
+        val primary = route.get()?.output?.captureResult(
+            maxBytes = maxBytes, waitFreshMs = waitFreshMs, preferFresh = preferFresh)
+        // A nearly empty JPEG is a blank ImageReader buffer, not the live Unity frame.
+        if (MainReadScreen.canUseBuffer(primary)) return primary
+        // preferFresh controls waiting, not whether an already-consumed frame is evidence.
+        val live = captureHelperIslandJpeg(maxBytes)
+        android.util.Log.i("MikaSideDisplay", "recovery=" + when {
+            live != null -> "LIVE_ISLAND_FRAME"
+            primary?.fresh == true -> "SMALL_ISLAND_FRAME"
+            else -> "NO_NEW_ISLAND_FRAME"
+        })
+        return live ?: primary?.takeIf { it.fresh }
+    }
+
+    /** ImageReader can miss a static Unity/privacy frame after the island is already
+     * visible to SurfaceFlinger. Capture only the bound task display, never
+     * Display 0, and never a display that is not the current lease. */
+    private suspend fun captureHelperIslandJpeg(maxBytes: Int): SecondaryCaptureResult? =
+        withContext(Dispatchers.IO) {
+            val r = route.get() ?: return@withContext null
+            if (r.displayId <= Display.DEFAULT_DISPLAY || !current()) return@withContext null
+            val listed = runCatching {
+                r.helper.runCommand("dumpsys SurfaceFlinger --display-id")
+            }.getOrNull() ?: return@withContext null
+            if (listed.getInt("exitCode", -1) != 0) return@withContext null
+            val name = manager?.getDisplay(r.displayId)?.takeIf { it.isValid }?.name
+                ?: return@withContext null
+            val sfId = secondarySurfaceId(listed.getString("output").orEmpty(), name)
+                ?: return@withContext null
+            if (route.get() !== r || !current()) return@withContext null
+            val dir = app.getExternalFilesDir(null) ?: return@withContext null
+            val png = java.io.File(dir, "mika-vd-" + System.nanoTime() + ".png")
+            val shot = runCatching {
+                r.helper.runSystemCommand(
+                    r.displayId,
+                    "screencap -d $sfId -p '${png.absolutePath}'",
+                )
+            }.getOrNull()
+            if (shot == null || shot.getInt("exitCode", -1) != 0 || !png.isFile || png.length() <= 0L) {
+                png.delete()
+                return@withContext null
+            }
+            val decoded = try {
+                if (route.get() !== r || !current()) return@withContext null
+                android.graphics.BitmapFactory.decodeFile(png.absolutePath)
+            } finally {
+                png.delete()
+            }
+            if (decoded == null) return@withContext null
+            try {
+                val jpeg = VisualJpeg.encodeBounded(decoded, maxBytes.coerceIn(16 * 1024, VisualJpeg.MAX_BYTES))
+                    ?: return@withContext null
+                SecondaryCaptureResult(
+                    jpeg = jpeg,
+                    frameSeq = SystemClock.elapsedRealtime(),
+                    fresh = true,
+                    width = decoded.width,
+                    height = decoded.height,
+                )
+            } finally {
+                if (!decoded.isRecycled) decoded.recycle()
+            }
+        }
 
     private fun authorized(helper: IMikaShell): Boolean = runCatching {
         val control = app.phone.shellControl
@@ -79,17 +213,102 @@ internal class SecondarySession(
                 power?.isInteractive == true && app.getSystemService(KeyguardManager::class.java)?.isDeviceLocked == false)
     }.getOrDefault(false)
 
+    private fun landscapeTarget(target: PlanApp): Boolean = runCatching {
+        val pm = app.packageManager
+        val component = target.component.takeIf { it.className.isNotBlank() }
+            ?: pm.getLaunchIntentForPackage(target.pkg)?.component
+            ?: return@runCatching false
+        when (pm.getActivityInfo(component, 0).screenOrientation) {
+            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
+            ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
+            ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE -> true
+            else -> false
+        }
+    }.getOrDefault(false)
+
+    private fun preserveSession(target: PlanApp) = landscapeTarget(target) || runCatching {
+        val info = app.packageManager.getActivityInfo(target.component, 0)
+        info.applicationInfo.category == android.content.pm.ApplicationInfo.CATEGORY_GAME ||
+            DisplayRecovery.handlesRuntimeLayout(info.screenOrientation, info.configChanges)
+    }.getOrDefault(false)
+
+    // Match dp bounds and density together before a game arrives. Never resize a live game here.
+    @Suppress("DEPRECATION")
+    private fun matchMainDisplay(helper: IMikaShell, id: Int, sink: SecondaryOutput, target: PlanApp) {
+        val main = manager?.getDisplay(Display.DEFAULT_DISPLAY) ?: return
+        val dm = DisplayMetrics().also(main::getRealMetrics)
+        val memory = android.app.ActivityManager.MemoryInfo()
+        val am = app.getSystemService(android.app.ActivityManager::class.java) ?: return
+        am.getMemoryInfo(memory)
+        if (am.isLowRamDevice || memory.lowMemory || !DisplayRecovery.canMatchDisplay(
+                dm.widthPixels, dm.heightPixels, dm.densityDpi, memory.availMem)) return
+        val alreadyLandscape = dm.widthPixels > dm.heightPixels && runCatching {
+            val task = helper.topTaskId(Display.DEFAULT_DISPLAY)
+            task > 0 && helper.packageOfTask(task) == target.pkg
+        }.getOrDefault(false)
+        val (w, h) = SecondaryPolicy.islandOutputSize(dm.widthPixels, dm.heightPixels, alreadyLandscape || sink.width > sink.height)
+        val matched = sink.resizeIsland(w, h, dm.densityDpi) { surface, width, height, dpi ->
+            helper.resizeDisplay(id, surface, width, height, dpi)
+        }
+        DevTraceLog.i("MikaSideDisplay", "match_main=$matched size=${sink.width}x${sink.height} dpi=${sink.dpi}")
+    }
+
+    private fun letterboxedWindow(r: Route, windows: List<AccessibilityWindowInfo>): Boolean {
+        if (r.output.width >= r.output.height) return false
+        val win = windows.firstOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.displayId == r.displayId
+        } ?: return false
+        val bounds = android.graphics.Rect().also(win::getBoundsInScreen)
+        return SecondaryPolicy.landscapeLetterboxed(
+            bounds.width(), bounds.height(), r.output.width, r.output.height)
+    }
+
+    private fun relandscapeIfLetterboxed(r: Route, windows: List<AccessibilityWindowInfo>): Boolean {
+        if (!letterboxedWindow(r, windows)) return false
+        val (nextW, nextH) = SecondaryPolicy.islandOutputSize(r.output.width, r.output.height, true)
+        val resized = r.output.resizeIsland(nextW, nextH) { surface, w, h, dpi ->
+            r.helper.resizeDisplay(r.displayId, surface, w, h, dpi)
+        }
+        // Let the live task redraw. A resize is not evidence of a missing activity.
+        return resized
+    }
+
+    /** Runtime landscape requests can letterbox after a portrait island has already
+     * been admitted. Resize from the live window, never from Display 0. */
+    fun ensureLandscapeIsland(): Boolean {
+        val r = route.get() ?: return false
+        val windows = service?.windowsOn(r.displayId).orEmpty()
+        return try {
+            relandscapeIfLetterboxed(r, windows)
+        } finally {
+            windows.forEach { runCatching { it.recycle() } }
+        }
+    }
+
     private fun sameTask(r: Route) = runCatching {
         authorized(r.helper) && r.helper.hasDisplay(r.displayId) && r.helper.topTaskId(r.displayId) == r.task &&
-            r.helper.displayOfTask(r.task) == r.displayId && r.helper.packageOfTask(r.task) == r.target.pkg &&
-            PlanApplications.bind(app, r.target.pkg, r.target.label) == r.target
+            r.helper.displayOfTask(r.task) == r.displayId &&
+            DisplaySwitchPolicy.taskOwnedByTarget(
+                packageOfTask = r.helper.packageOfTask(r.task),
+                expectedPkg = r.target.pkg,
+                boundTask = true,
+            ) &&
+            identityMatches(r.target)
     }.getOrDefault(false)
 
     private fun primaryFocus(): Boolean {
         val svc = service ?: return true
-        return svc.windowsOn(Display.DEFAULT_DISPLAY).any {
+        val windows = svc.windowsOn(Display.DEFAULT_DISPLAY)
+        // Moving a leftover task onto the island can briefly leave Display 0 with no
+        // focused window. That is not a stolen secondary focus.
+        val applicationFocused = windows.any {
             it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.isFocused
         }
+        return SecondaryPolicy.islandKeepsPrimaryFocus(
+            applicationWindowFocused = applicationFocused,
+            anyWindowFocused = windows.any { it.isFocused },
+        )
     }
 
     /**
@@ -149,8 +368,9 @@ internal class SecondarySession(
         val shortEdge = minOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(720)
         val longEdge = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1280)
         val scale = minOf(1f, 720f / shortEdge, 1600f / longEdge)
-        val vdWidth = ((dm.widthPixels * scale).toInt() and 1.inv()).coerceIn(360, 1080)
-        val vdHeight = ((dm.heightPixels * scale).toInt() and 1.inv()).coerceIn(640, 1920)
+        val rawWidth = ((dm.widthPixels * scale).toInt() and 1.inv()).coerceIn(360, 1080)
+        val rawHeight = ((dm.heightPixels * scale).toInt() and 1.inv()).coerceIn(640, 1920)
+        val (vdWidth, vdHeight) = SecondaryPolicy.islandOutputSize(rawWidth, rawHeight, landscapeTarget(target))
         val vdDpi = (dm.densityDpi * scale).toInt().coerceIn(160, 480)
         val sink = runCatching {
             SecondaryOutput(vdWidth, vdHeight, vdDpi, { proof() }, captureMode = true) {
@@ -174,6 +394,7 @@ internal class SecondarySession(
             }
             if (!reserved || !authorized(helper)) return@withContext false
 
+            if (preserveSession(target)) matchMainDisplay(helper, id, sink, target)
             val rc = runCatching { helper.startApp(id, target.pkg) }.getOrDefault(2)
             if (rc != 0) {
                 DevTraceLog.i("MikaSideDisplay", "engine=shell_pure_vision startApp_failed display=$id rc=$rc pkg=${target.pkg}")
@@ -201,7 +422,7 @@ internal class SecondarySession(
                         helper.asBinder().linkToDeath(death, 0)
                         disconnect = app.appScope.launch(Dispatchers.IO) {
                             app.phone.hub.shell.first { it !== helper }
-                            if (route.get() === r) handBack()
+                            if (route.get()?.helper === r.helper) handBack()
                         }
                         if (!authorized(helper)) handBack()
                     } catch (_: Exception) { handBack() }
@@ -282,7 +503,9 @@ internal class SecondarySession(
         val dm = svc.resources.displayMetrics
         val scale = minOf(1f, 720f / minOf(dm.widthPixels, dm.heightPixels),
             1440f / maxOf(dm.widthPixels, dm.heightPixels))
-        val sink = runCatching { SecondaryOutput((dm.widthPixels*scale).toInt(), (dm.heightPixels*scale).toInt(),
+        val (islandW, islandH) = SecondaryPolicy.islandOutputSize(
+            (dm.widthPixels*scale).toInt(), (dm.heightPixels*scale).toInt(), landscapeTarget(target))
+        val sink = runCatching { SecondaryOutput(islandW, islandH,
             (dm.densityDpi*scale).toInt().coerceIn(120,640), { proof() }, captureMode = true) {
                 power?.let { it.isPowerSaveMode || it.currentThermalStatus >= PowerManager.THERMAL_STATUS_MODERATE } != false
             } }.getOrNull() ?: unavailable(SecondaryGuard.noDisplay)
@@ -298,6 +521,8 @@ internal class SecondarySession(
                 manager?.getDisplay(id)?.isValid != true || !helper.hasDisplay(id)) unavailable(SecondaryGuard.noDisplay)
             if (PlanApplications.bind(app, target.pkg, target.label) != target)
                 throw PlanHalt("APP_CHANGED", "目标应用已变更，未启动。")
+            val preserve = preserveSession(target)
+            if (preserve) matchMainDisplay(helper, id, sink, target)
             // Keep display 0 dark before the OS sees the launch. Set the
             // flag inside withContext: cancellation may discard its return.
             withContext(Dispatchers.Main.immediate) {
@@ -308,13 +533,38 @@ internal class SecondarySession(
             // A rejected stale preflight above must not change the next proposal's display.
             primaryOnResume = true
             handed = true
-            val result = helper.startIslandApp(id, target.pkg, target.component.className)
+            // An already running Settings/task on display 0 is reused by am start and
+            // never lands on the island. Move that root task first; only cold-start
+            // when no task exists. START_IN_USE_ON_MAIN is retried as a move.
+            val userId = android.os.Process.myUid() / 100000
+            fun existingTask(): IntArray? = runCatching {
+                helper.findTaskForPackage(target.pkg, userId, id)
+            }.getOrNull()?.takeIf { it.size >= 2 && it[0] > 0 }
+            fun moveExisting(found: IntArray): Boolean {
+                if (found[1] == id) return true
+                return runCatching { helper.moveTask(found[0], id) }.getOrDefault(false) &&
+                    runCatching { helper.displayOfTask(found[0]) }.getOrDefault(-1) == id
+            }
+            val preexisting = existingTask()
+            var moved = preexisting != null && moveExisting(preexisting)
+            // Keep a live game in place. Ordinary apps still need their launcher entry.
+            fun enter() = DisplayRecovery.enterIsland(moved, preserve) {
+                helper.startIslandApp(id, target.pkg, target.component.className)
+            }
+            var result = enter()
             if (result == 1) {
-                handed = false // helper positively declined before am start; no OS launch occurred
-                unavailable(SecondaryGuard.declined)
+                val retry = existingTask()
+                if (retry != null && moveExisting(retry)) {
+                    moved = true
+                    result = enter()
+                }
+                if (result == 1 && !moved) {
+                    handed = false // helper positively declined before am start; no OS launch occurred
+                    unavailable(SecondaryGuard.declined)
+                }
             }
             // A successful command is not evidence that the launch reached this display.
-            for (attempt in 0 until 10) {
+            for (attempt in 0 until 72) {
                 if (!authorized(helper)) break
                 val task = helper.topTaskId(id)
                 if (task > 0 && helper.packageOfTask(task) == target.pkg) {
@@ -325,9 +575,19 @@ internal class SecondarySession(
                     if (hasProtectedWindow(r, windows)) {
                         sink.stop()
                         protectedHandoff = true
-                        throw PlanHalt("PROTECTED_SCREEN", "已停止副屏采集，请在主屏亲自处理。", "HELD")
+                        throw PlanHalt("PROTECTED_SCREEN", LOGIN_PREVIEW_HOLD, "HELD")
                     }
-                    if (primaryFocus() && candidateWindow(r, windows) != null) {
+                    val resized = relandscapeIfLetterboxed(r, windows)
+                    windows.forEach { runCatching { it.recycle() } }
+                    if (resized) {
+                        delay(500)
+                        continue
+                    }
+                    val sizedWindows = svc.windowsOn(id)
+                    val admittedNow = primaryFocus() &&
+                        (candidateWindow(r, sizedWindows) != null || helperVisionSurface(r, sizedWindows))
+                    sizedWindows.forEach { runCatching { it.recycle() } }
+                    if (admittedNow) {
                         if (!owner.compareAndSet(null, this)) break
                         synchronized(route) {
                             route.set(r)
@@ -341,7 +601,7 @@ internal class SecondarySession(
                             helper.asBinder().linkToDeath(death, 0)
                             disconnect = app.appScope.launch(Dispatchers.IO) {
                                 app.phone.hub.shell.first { it !== helper }
-                                if (route.get() === r) handBack()
+                                if (route.get()?.helper === r.helper) handBack()
                             }
                             if (!authorized(helper)) handBack()
                         } catch (_: Exception) { handBack() }
@@ -386,39 +646,76 @@ internal class SecondarySession(
 
     private fun candidateWindow(r: Route, windows: List<AccessibilityWindowInfo> =
         service?.windowsOn(r.displayId).orEmpty()): AccessibilityWindowInfo? {
-        val win = windows.singleOrNull() ?: return null
-        if (win.type != AccessibilityWindowInfo.TYPE_APPLICATION || win.displayId != r.displayId ||
-            !win.isFocused || win.isInPictureInPictureMode) return null
+        // Extra system/IME windows on the island must not hide the sole app window.
+        val win = windows.singleOrNull {
+            it.type == AccessibilityWindowInfo.TYPE_APPLICATION && it.displayId == r.displayId
+        } ?: return null
+        if (win.isInPictureInPictureMode) return null
+        if (!SecondaryPolicy.secondaryWindowAdmissible(win.isFocused, win.isActive,
+                windows.any { it.isFocused })) return null
         if (win.childCount > 0 || win.parent != null) return null
         val bounds = android.graphics.Rect().also(win::getBoundsInScreen)
         val region = android.graphics.Region().also(win::getRegionInScreen)
-        if (bounds.isEmpty || !region.isRect || region.bounds != bounds ||
-            bounds != android.graphics.Rect(0, 0, r.output.width, r.output.height)) return null
-        val root = win.root ?: return null
-        return win.takeIf { root.windowId == win.id && root.packageName?.toString() == r.target.pkg }
+        if (bounds.isEmpty ||
+            !SecondaryPolicy.secondaryWindowCoversDisplay(
+                bounds.left, bounds.top, bounds.right, bounds.bottom,
+                r.output.width, r.output.height)) return null
+        val root = win.root
+        if (root != null) {
+            return win.takeIf { root.windowId == win.id && root.packageName?.toString() == r.target.pkg }
+        }
+        // Games can expose a fullscreen island window with no readable root.
+        return win.takeIf { sameTask(r) }
+    }
+
+    /** Helper-bound task on this island, used when accessibility cannot confirm a
+     * sparse or rotating game window. Foreign packages on the same display still block. */
+    fun helperVisionSurface(rWindows: List<AccessibilityWindowInfo>? = null): Boolean {
+        val r = route.get() ?: return false
+        val windows = rWindows ?: service?.windowsOn(r.displayId).orEmpty()
+        return helperVisionSurface(r, windows)
+    }
+
+    private fun helperVisionSurface(r: Route, windows: List<AccessibilityWindowInfo>): Boolean {
+        if (!sameTask(r) || !primaryFocus() || hasProtectedWindow(r, windows)) return false
+        return windows.none { win ->
+            if (win.displayId != r.displayId || win.type != AccessibilityWindowInfo.TYPE_APPLICATION)
+                false
+            else {
+                val pkg = win.root?.packageName?.toString()
+                pkg != null && pkg != r.target.pkg
+            }
+        }
     }
 
     fun verifyWindow(win: AccessibilityWindowInfo) {
+        followSystemLink(win)
         val svc = service ?: return
         val r = route.get() ?: return
         val bound = sameTask(r)
         val windows = if (bound) svc.windowsOn(r.displayId) else emptyList()
         val candidate = if (bound) candidateWindow(r, windows) else null
         if (candidate?.id != win.id && hasProtectedWindow(r, windows)) {
-            revoke()
-            throw PlanHalt("PROTECTED_SCREEN", "已停止副屏采集，请在主屏亲自处理。", "HELD")
+            throw PlanHalt("PROTECTED_SCREEN", LOGIN_PREVIEW_HOLD, "HELD")
         }
-        if (!bound || !primaryFocus() || win.displayId != r.displayId || candidate?.id != win.id) {
+        if (!bound || !primaryFocus() || win.displayId != r.displayId) {
             revoke()
             throw PlanHalt("SECONDARY_HANDOFF", "副屏已不可用，已暂停，请在主屏核对。", "HELD")
         }
-        val root = win.root ?: run {
+        if (candidate?.id != win.id && !helperVisionSurface(r, windows)) {
             revoke()
-            throw PlanHalt("SECONDARY_HANDOFF", "无法确认副屏，已暂停。", "HELD")
+            throw PlanHalt("SECONDARY_HANDOFF", "副屏已不可用，已暂停，请在主屏核对。", "HELD")
+        }
+        val root = win.root
+        if (root == null) {
+            if (!helperVisionSurface(r, windows)) {
+                revoke()
+                throw PlanHalt("SECONDARY_HANDOFF", "无法确认副屏，已暂停。", "HELD")
+            }
+            return
         }
         if (SecondaryTree.inspect(root, win.id, r.target.pkg) == SecondaryTree.Verdict.PROTECTED) {
-            revoke()
-            throw PlanHalt("PROTECTED_SCREEN", "已停止副屏采集，请在主屏亲自处理。", "HELD")
+            throw PlanHalt("PROTECTED_SCREEN", LOGIN_PREVIEW_HOLD, "HELD")
         }
     }
 
@@ -455,7 +752,11 @@ internal class SecondarySession(
             !(control.paired || control.shizukuStart) || helper.identity()?.firstOrNull() != 2000 ||
             PlanApplications.bind(app, target.pkg, target.label) != target) return null
         val task = helper.topTaskId(display)
-        if (task <= 0 || helper.packageOfTask(task) != target.pkg || helper.displayOfTask(task) != display) return null
+        val boundHere = display != Display.DEFAULT_DISPLAY && route.get()?.let {
+            it.displayId == display && it.task == task && it.target == target
+        } == true
+        if (task <= 0 || helper.displayOfTask(task) != display ||
+            !DisplaySwitchPolicy.taskOwnedByTarget(helper.packageOfTask(task), target.pkg, boundHere)) return null
         val active = route.get()
         if (display != Display.DEFAULT_DISPLAY && (active == null || active.displayId != display ||
                 active.task != task || active.target != target || !sameTask(active) || !primaryFocus())) return null
@@ -464,7 +765,9 @@ internal class SecondarySession(
         if (display == Display.DEFAULT_DISPLAY && (active != null || all.size() != 1)) return null
         val windows = all[display] ?: return null
         val win = windows.singleOrNull { it.type == AccessibilityWindowInfo.TYPE_APPLICATION } ?: return null
-        if (!win.isFocused || win.displayId != display || win.isInPictureInPictureMode ||
+        val admittedFocus = if (display == Display.DEFAULT_DISPLAY) win.isFocused
+            else SecondaryPolicy.secondaryWindowAdmissible(win.isFocused, win.isActive, windows.any { it.isFocused })
+        if (!admittedFocus || win.displayId != display || win.isInPictureInPictureMode ||
             (display == Display.DEFAULT_DISPLAY && !win.isActive) || win.parent != null || win.childCount != 0 ||
             windows.any { it.id != win.id && (it.isFocused || it.isActive ||
                 it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) }) return null
@@ -478,6 +781,51 @@ internal class SecondarySession(
         return ProtectedBack.Focus(display, task, target.pkg, win.id, generation, event, touches, helper)
     }
 
+    private val backInFlight = AtomicBoolean()
+    private val restarted = AtomicBoolean()
+
+    // Keep the window observer from cancelling the action between dispatch and readback.
+    private fun trackedBack(display: Int, send: () -> Boolean): Boolean {
+        val r = route.get() ?: return false
+        if (display != r.displayId || !backInFlight.compareAndSet(false, true)) return false
+        val h = r.helper
+        fun live() = !switching.get() && route.get() === r && authorized(h) &&
+            app.cloud.plans.progress.value?.let { it.taskId == taskId && it.running } == true
+        try {
+            if (!live() || !sameTask(r) || !send()) return false
+            Thread.sleep(320)
+            if (route.get() === r && sameTask(r)) return true
+            val task = DisplayRecovery.settle(
+                active = { live() && h.hasDisplay(display) && identityMatches(r.target) },
+                locate = { h.findTaskForPackage(r.target.pkg, -1, display) },
+                top = { h.topTaskId(display) },
+                display = display,
+                reopen = {
+                    if (!live() || !restarted.compareAndSet(false, true)) false else {
+                        r.output.clear()
+                        android.util.Log.i("MikaSideDisplay", "task_id=$taskId display=$display recovery=REOPEN_AFTER_BACK")
+                        h.startIslandApp(display, r.target.pkg, r.target.component.className) == 0
+                    }
+                },
+                sleep = { Thread.sleep(140) },
+            )
+            val next = task?.let { r.copy(task = it) }
+            if (next != null && live() && sameTask(next) && route.compareAndSet(r, next)) {
+                generation.incrementAndGet()
+                r.output.clear()
+                r.output.action()
+                android.util.Log.i("MikaSideDisplay", "task_id=$taskId display=$display recovery=REBOUND")
+                return true
+            }
+            if (live()) revoke()
+            throw PlanHalt("APP_UNAVAILABLE", "返回后目标应用已离开副屏，无法核实恢复结果，未重复返回。", "FAILED")
+        } catch (e: android.os.RemoteException) {
+            throw PlanHalt("PLAN_INTERRUPTED", "控制助手断开，返回结果未核实。", "FAILED")
+        } finally {
+            backInFlight.set(false)
+        }
+    }
+
     fun back(expectedWindow: Int, expectedDisplay: Int, fresh: () -> Boolean = { true }): Boolean {
         fun hold(): Nothing {
             revoke()
@@ -488,12 +836,21 @@ internal class SecondarySession(
             @Suppress("DEPRECATION")
             val uid = app.packageManager.getApplicationInfo(r.target.pkg, 0).uid
             if (r.displayId != expectedDisplay) hold()
-            val win = candidateWindow(r)?.takeIf { it.id == expectedWindow } ?: hold()
-            // v4.4 C07-1: a secondary action must never leak to the main display.
-            assertDisplayIsolation(r.displayId, win.displayId)
-            verifyWindow(win)
-            if (route.get() !== r || !authorized(r.helper) || !fresh() ||
-                !r.helper.backIslandApp(r.displayId, r.task, r.target.pkg, uid)) hold()
+            val win = candidateWindow(r)?.takeIf { it.id == expectedWindow || expectedWindow <= 0 }
+            if (win != null) {
+                // v4.4 C07-1: a secondary action must never leak to the main display.
+                assertDisplayIsolation(r.displayId, win.displayId)
+                verifyWindow(win)
+            } else if (!helperVisionSurface()) hold()
+            // Return false before dispatch so the engine reports NOT_ISSUED and reads a fresh frame.
+            if (app.cloud.plans.deferEntryBack(taskId, r.target.pkg, preserveSession(r.target))) {
+                android.util.Log.i("MikaSideDisplay", "task_id=$taskId display=$expectedDisplay recovery=REOBSERVE_ENTRY")
+                return false
+            }
+            // Called on the IO worker. Keep dispatch and acknowledgement in one operation.
+            if (!trackedBack(expectedDisplay) {
+                    route.get() === r && fresh() && r.helper.backIslandApp(r.displayId, r.task, r.target.pkg, uid)
+                }) hold()
             return true
         } catch (e: PlanHalt) {
             revoke()
@@ -522,6 +879,13 @@ internal class SecondarySession(
 
     private fun handBack(securityHold: Boolean = false) {
         if (!running || revoked.get()) return
+        if (securityHold) {
+            // Keep the secondary lease so login can finish on the preview.
+            // If the preview is black or IME focus is limited, the island still
+            // offers a one-tap switch to the main display.
+            app.cloud.plans.pause(taskId, securityHold = true)
+            return
+        }
         primaryOnResume = true
         revoke()
         app.cloud.plans.pause(taskId, securityHold)
@@ -531,7 +895,28 @@ internal class SecondarySession(
         val r = route.get() ?: return null
         val before = generation.get()
         if (!sameTask(r)) {
-            if (notifyLostTask && route.get() === r && !revoked.get()) handBack()
+            val settling = pendingLink?.let { it.route === r && SystemClock.elapsedRealtime() < it.until } == true
+            if (!switching.get() && !settling && notifyLostTask && route.get() === r && !revoked.get() &&
+                !backInFlight.get() && checkingLoss.compareAndSet(false, true)) {
+                app.appScope.launch(Dispatchers.IO) {
+                    try {
+                        delay(550)
+                        if (route.get() === r && !switching.get() && !backInFlight.get() && !revoked.get() &&
+                            !sameTask(r) && route.get() === r) {
+                            val gone = runCatching {
+                                authorized(r.helper) && r.helper.hasDisplay(r.displayId) &&
+                                    r.helper.topTaskId(r.displayId) < 0 &&
+                                    r.helper.findTaskForPackage(r.target.pkg, -1, r.displayId)?.isEmpty() == true
+                            }.getOrDefault(false)
+                            if (route.get() === r && !switching.get() && !backInFlight.get() && !revoked.get()) {
+                                if (gone) app.cloud.plans.targetExited(taskId) else handBack()
+                            }
+                        }
+                    } finally {
+                        checkingLoss.set(false)
+                    }
+                }
+            }
             return null
         }
         val svc = service
@@ -552,15 +937,34 @@ internal class SecondarySession(
         val windows = svc.windowsOn(r.displayId)
         val win = candidateWindow(r, windows) ?: run {
             // Closed or transitioning previews must not suppress S1/S2 detection.
-            if (hasProtectedWindow(r, windows)) handBack(securityHold = true)
-            return null
+            if (hasProtectedWindow(r, windows)) {
+                handBack(securityHold = true)
+                return null
+            }
+            if (!helperVisionSurface(r, windows) ||
+                route.get() !== r || before != generation.get() || revoked.get()) return null
+            return SecondaryPolicy.Proof(
+                display = r.displayId, task = r.task, window = r.task, epoch = before,
+                focused = true, primaryFocused = true, exclusive = true, bound = true, publicTree = true,
+            )
         }
-        val root = win.root ?: return null
+        val root = win.root ?: run {
+            if (!helperVisionSurface(r, windows) ||
+                route.get() !== r || before != generation.get() || revoked.get()) return null
+            return SecondaryPolicy.Proof(
+                display = r.displayId, task = r.task, window = win.id, epoch = before,
+                focused = true, primaryFocused = true, exclusive = true, bound = true, publicTree = true,
+            )
+        }
         val safe = SecondaryTree.inspect(root, win.id, r.target.pkg)
         if (safe == SecondaryTree.Verdict.PROTECTED) { handBack(securityHold = true); return null }
         if (!app.appAccess.current().canShare(r.target.pkg) ||
             route.get() !== r || before != generation.get() || revoked.get()) return null
-        return SecondaryPolicy.Proof(r.displayId, r.task, win.id, before, win.isFocused,
+        // Proof.focused is the admission bit: STEAL_TOP_FOCUS_DISABLED leaves the
+        // secondary window globally unfocused, matching candidateWindow().
+        val admittedFocus = SecondaryPolicy.secondaryWindowAdmissible(
+            win.isFocused, win.isActive, windows.any { it.isFocused })
+        return SecondaryPolicy.Proof(r.displayId, r.task, win.id, before, admittedFocus,
             primaryFocus(), exclusive = true, bound = true, publicTree = safe == SecondaryTree.Verdict.PUBLIC)
     }
 
@@ -596,7 +1000,8 @@ internal class SecondarySession(
                     if (display != Display.DEFAULT_DISPLAY && !helper.hasDisplay(display)) null
                     else helper.topTaskId(display).takeIf { top ->
                         top == task && helper.displayOfTask(top) == display &&
-                            helper.packageOfTask(top) == target.pkg &&
+                            DisplaySwitchPolicy.taskOwnedByTarget(
+                                helper.packageOfTask(top), target.pkg, boundTask = true) &&
                             PlanApplications.bind(app, target.pkg, target.label) == target
                     }
                 }, move = { helper.moveTask(it, Display.DEFAULT_DISPLAY) })
@@ -623,7 +1028,7 @@ internal class SecondarySession(
         var failReason = "副屏切换未就绪"
         try {
             val existing = route.get()
-            if (existing != null && runCatching { existing.helper.hasDisplay(existing.displayId) }.getOrDefault(false)) {
+            if (existing != null && existing.target.pkg == target.pkg && sameTask(existing)) {
                 userPrefersMain = false
                 primaryOnResume = false
                 switchStateFlow.value = DisplaySwitchState.Succeeded(onSecondary = true, displayId = existing.displayId)
@@ -634,13 +1039,31 @@ internal class SecondarySession(
                 failReason = "敏感应用不允许切入副屏"
                 return@withContext false
             }
-            userPrefersMain = false
-            primaryOnResume = false
+            if (existing != null) {
+                failReason = "副屏中的应用已变化，请重新确认当前页面"
+                return@withContext false
+            }
             revoked.set(false)
             val sdk = Build.VERSION.SDK_INT
-            val helper = app.phone.hub.shell.value?.takeIf { sdk >= SecondaryGuard.MIN_SDK && authorized(it) }
-            if (helper == null) {
-                failReason = "内置 Shell 通道未就绪"
+            val control = app.phone.shellControl
+            // A reconnect can publish the binder and status in separate callbacks.
+            val channel = app.phone.hub.shell
+            if (control.status.value == BuiltinShellStatus.Connecting ||
+                control.status.value == BuiltinShellStatus.Running && channel.value == null) {
+                withTimeoutOrNull(2_500L) {
+                    control.status.first { it != BuiltinShellStatus.Connecting }
+                    if (control.status.value == BuiltinShellStatus.Running) channel.first { it != null }
+                }
+            }
+            val helper = channel.value
+            if (sdk < SecondaryGuard.MIN_SDK || !IslandPreferences.secondary(app) ||
+                helper == null || !authorized(helper)) {
+                failReason = when {
+                    sdk < SecondaryGuard.MIN_SDK -> "当前 Android 版本不支持虚拟副屏"
+                    !IslandPreferences.secondary(app) -> "副屏选项已关闭，请在灵动岛设置里开启"
+                    !current() -> "当前任务已暂停或会话已变化，未迁移应用"
+                    else -> switchChannelMessage(control.status.value, helper != null)
+                }
                 return@withContext false
             }
             val supportsActivities = runCatching {
@@ -660,9 +1083,11 @@ internal class SecondarySession(
             val dm = app.getResources().displayMetrics
             val shortEdge = minOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(720)
             val longEdge = maxOf(dm.widthPixels, dm.heightPixels).coerceAtLeast(1280)
-            val scale = minOf(1f, 720f / shortEdge, 1600f / longEdge)
-            val vdWidth = ((dm.widthPixels * scale).toInt() and 1.inv()).coerceIn(360, 1080)
-            val vdHeight = ((dm.heightPixels * scale).toInt() and 1.inv()).coerceIn(640, 1920)
+            val island = service != null
+            val scale = minOf(1f, 720f / shortEdge, (if (island) 1440f else 1600f) / longEdge)
+            val rawWidth = ((dm.widthPixels * scale).toInt() and 1.inv()).coerceIn(360, 1080)
+            val rawHeight = ((dm.heightPixels * scale).toInt() and 1.inv()).coerceIn(640, 1920)
+            val (vdWidth, vdHeight) = SecondaryPolicy.islandOutputSize(rawWidth, rawHeight, landscapeTarget(target))
             val vdDpi = (dm.densityDpi * scale).toInt().coerceIn(160, 480)
             val sink = runCatching {
                 SecondaryOutput(vdWidth, vdHeight, vdDpi, { proof() }, captureMode = true) {
@@ -678,8 +1103,10 @@ internal class SecondarySession(
             var admitted = false
             var reserved = false
             try {
-                id = runCatching { helper.createDisplay(sink.surface, sink.width, sink.height, sink.dpi) }
-                    .getOrDefault(Display.INVALID_DISPLAY)
+                id = runCatching {
+                    if (island) helper.createIslandDisplay(sink.surface, sink.width, sink.height, sink.dpi)
+                    else helper.createDisplay(sink.surface, sink.width, sink.height, sink.dpi)
+                }.getOrDefault(Display.INVALID_DISPLAY)
                 if (id <= Display.DEFAULT_DISPLAY || !authorized(helper) ||
                     manager?.getDisplay(id)?.isValid != true || !helper.hasDisplay(id)) {
                     failReason = "创建虚拟副屏失败"
@@ -693,22 +1120,90 @@ internal class SecondarySession(
                     return@withContext false
                 }
 
-                val mainTask = runCatching { helper.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
-                val mainPkg = if (mainTask > 0) runCatching { helper.packageOfTask(mainTask) }.getOrNull() else null
-                val moved = mainTask > 0 && mainPkg == target.pkg &&
+                if (preserveSession(target)) matchMainDisplay(helper, id, sink, target)
+                val remembered = lastHandoffTask.takeIf {
+                    lastHandoffPkg == target.pkg && it > 0 &&
+                        DisplaySwitchPolicy.taskOwnedByTarget(
+                            runCatching { helper.packageOfTask(it) }.getOrNull(),
+                            target.pkg,
+                            boundTask = true,
+                        ) &&
+                        runCatching { helper.displayOfTask(it) }.getOrDefault(-1) >= 0
+                } ?: -1
+                val topMain = runCatching { helper.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
+                val topPkg = if (topMain > 0) runCatching { helper.packageOfTask(topMain) }.getOrNull() else null
+                val userId = android.os.Process.myUid() / 100000
+                val found = runCatching { helper.findTaskForPackage(target.pkg, userId, id) }.getOrNull()
+                    ?.takeIf { it.size >= 2 && it[0] > 0 }
+                val mainTask = DisplaySwitchPolicy.chooseSecondaryTask(
+                    rememberedTask = remembered,
+                    rememberedPkg = if (remembered > 0) target.pkg else null,
+                    topMainTask = topMain,
+                    topMainPkg = topPkg,
+                    foundTask = found?.get(0) ?: -1,
+                    foundDisplay = found?.get(1) ?: -1,
+                    expectedPkg = target.pkg,
+                    secondaryDisplay = id,
+                )
+                var moved = mainTask > 0 &&
                     runCatching { helper.moveTask(mainTask, id) }.getOrDefault(false)
-                if (!moved) {
-                    val rc = runCatching { helper.startApp(id, target.pkg) }.getOrDefault(2)
-                    if (rc != 0) {
-                        failReason = "系统拒绝将 ${target.label} 切入副屏（rc=$rc）"
-                        DevTraceLog.i("MikaSideDisplay", "switchToSecondary startApp_failed display=$id rc=$rc pkg=${target.pkg}")
-                        return@withContext false
-                    }
+                // A leftover same-package task on Display 0 must not stay behind after the
+                // original homepage task is handed back to the island.
+                repeat(3) {
+                    val leftover = runCatching { helper.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
+                    if (leftover <= 0 || leftover == mainTask) return@repeat
+                    if (runCatching { helper.packageOfTask(leftover) }.getOrNull() != target.pkg) return@repeat
+                    if (runCatching { helper.moveTask(leftover, id) }.getOrDefault(false)) moved = true
                 }
+                // Keep the display, launch and back operations on the same helper protocol.
+                fun launchTarget() = runCatching {
+                    if (island) helper.startIslandApp(id, target.pkg, target.component.className)
+                    else helper.startApp(id, target.pkg)
+                }.getOrDefault(2)
+                var relaunched = !moved
+                val launched = if (moved) 0 else launchTarget()
+                if (!moved && launched != 0) {
+                    failReason = "系统拒绝将 ${target.label} 切入副屏（rc=$launched）"
+                    DevTraceLog.i("MikaSideDisplay", "switchToSecondary startApp_failed display=$id rc=$launched pkg=${target.pkg}")
+                    return@withContext false
+                }
+                var stableTask = -1
+                var consecutive = 0
                 for (attempt in 0 until 20) {
                     if (!authorized(helper)) break
+                    val claimedTask = when {
+                        remembered > 0 -> remembered
+                        mainTask > 0 -> mainTask
+                        else -> -1
+                    }
+                    val rememberedOnIsland = remembered <= 0 ||
+                        runCatching { helper.displayOfTask(remembered) }.getOrDefault(-1) < 0 || (
+                        runCatching { helper.displayOfTask(remembered) }.getOrDefault(-1) == id &&
+                            DisplaySwitchPolicy.taskOwnedByTarget(
+                                runCatching { helper.packageOfTask(remembered) }.getOrNull(),
+                                target.pkg,
+                                boundTask = true,
+                            )
+                        )
                     val task = runCatching { helper.topTaskId(id) }.getOrDefault(-1)
-                    if (task > 0 && runCatching { helper.packageOfTask(task) }.getOrNull() == target.pkg) {
+                    val taskOwned = task > 0 && (
+                        (claimedTask > 0 && task == claimedTask &&
+                            runCatching { helper.displayOfTask(task) }.getOrDefault(-1) == id &&
+                            DisplaySwitchPolicy.taskOwnedByTarget(
+                                runCatching { helper.packageOfTask(task) }.getOrNull(),
+                                target.pkg,
+                                boundTask = true,
+                            )) ||
+                            runCatching { helper.packageOfTask(task) }.getOrNull() == target.pkg
+                        )
+                    if (!relaunched && attempt >= 4 && task <= 0 && claimedTask > 0 &&
+                        runCatching { helper.displayOfTask(claimedTask) }.getOrNull() == -1) {
+                        relaunched = true
+                        launchTarget()
+                    }
+                    consecutive = if (!rememberedOnIsland || !taskOwned) 0 else if (stableTask == task) consecutive + 1 else 1
+                    stableTask = task
+                    if (consecutive >= 5) {
                         val r = Route(helper, id, sink, target, task)
                         if (!sameTask(r)) break
                         val claimed = owner.compareAndSet(null, this@SecondarySession) || owner.get() === this@SecondarySession
@@ -720,6 +1215,8 @@ internal class SecondarySession(
                             visible.value = true
                             activeDisplayFlow.value = r.displayId
                         }
+                        userPrefersMain = false
+                        primaryOnResume = false
                         switchStateFlow.value = DisplaySwitchState.Succeeded(onSecondary = true, displayId = id)
                         DevTraceLog.i(
                             "MikaSideDisplay",
@@ -729,7 +1226,7 @@ internal class SecondarySession(
                             helper.asBinder().linkToDeath(death, 0)
                             disconnect = app.appScope.launch(Dispatchers.IO) {
                                 app.phone.hub.shell.first { it !== helper }
-                                if (route.get() === r) handBack()
+                                if (route.get()?.helper === r.helper) handBack()
                             }
                             if (!authorized(helper)) handBack()
                         } catch (_: Exception) { handBack() }
@@ -761,6 +1258,8 @@ internal class SecondarySession(
             if (switchStateFlow.value is DisplaySwitchState.Switching) {
                 switchStateFlow.value = DisplaySwitchState.Failed(toSecondary = true, reason = failReason)
             }
+            if (com.wangzan101.mika.BuildConfig.DEBUG)
+                android.util.Log.i("MikaSideDisplay", "task_id=$taskId result=${switchStateFlow.value} display=$displayId")
             switching.set(false)
         }
     }
@@ -770,49 +1269,110 @@ internal class SecondarySession(
      * main screen (`Display.DEFAULT_DISPLAY` — never Mika's MainActivity) and continues running
      * seamlessly without pausing the task. Confirms handoff before returning `true`.
      */
-    suspend fun switchToMainDisplay(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun switchToMainDisplay(): Boolean = switchToMainDisplay(automatic = false)
+
+    suspend fun switchToMainDisplay(automatic: Boolean): Boolean = withContext(Dispatchers.IO) {
         if (!switching.compareAndSet(false, true)) {
             switchStateFlow.value = DisplaySwitchState.Failed(toSecondary = false, reason = "正在切换屏幕，请稍候")
             return@withContext false
         }
         switchStateFlow.value = DisplaySwitchState.Switching(toSecondary = false)
         try {
-            userPrefersMain = true
-            primaryOnResume = true
-            val r = route.getAndSet(null)
+            val r = route.get()
             if (r == null) {
                 switchStateFlow.value = DisplaySwitchState.Failed(toSecondary = false, reason = "当前未运行在副屏")
                 return@withContext false
             }
-            revoked.set(true)
-            generation.incrementAndGet()
-            ControlBorder.registerDisplayGlow(r.displayId, false)
-            disconnect?.cancel()
-            disconnect = null
-            runCatching { r.helper.asBinder().unlinkToDeath(death, 0) }
-            if (owner.compareAndSet(this@SecondarySession, null)) {
-                visible.value = false
-                activeDisplayFlow.value = null
+            if (automatic && (!current() || app.phone.hub.shell.value !== r.helper ||
+                    app.cloud.plans.progress.value?.let { it.taskId == taskId && it.running } != true)) {
+                switchStateFlow.value = DisplaySwitchState.Failed(false, "任务已变化，未自动切换")
+                return@withContext false
             }
+            fun residesOnMain() = DisplaySwitchPolicy.taskResidesOnMain(
+                task = r.task,
+                displayOfTask = runCatching { r.helper.displayOfTask(r.task) }.getOrDefault(-1),
+                packageOfTask = runCatching { r.helper.packageOfTask(r.task) }.getOrNull(),
+                expectedPkg = r.target.pkg,
+                boundTask = true,
+            )
             var handoffResult = SecondaryPolicy.Handoff.NOT_BOUND
             try {
-                handoffResult = destroy(r.helper, r.displayId, r.output, r.target, move = true, task = r.task)
-            } finally {
-                ControlBorder.releaseSecondary(r.displayId, app.cloud.plans.progress.value?.takeIf {
-                    it.taskId == taskId && it.running
-                })
-                revoked.set(false)
+                // Confirm against the original task landing on Display 0. The user is
+                // usually still inside Mika, so requiring that task to be top-of-stack
+                // falsely reports failure and used to tear the VirtualDisplay down.
+                handoffResult = SecondaryPolicy.handoff(r.displayId, r.task, topForTarget = { display ->
+                    if (display == Display.DEFAULT_DISPLAY) {
+                        r.task.takeIf { residesOnMain() }
+                    } else if (!r.helper.hasDisplay(display)) {
+                        null
+                    } else {
+                        r.helper.topTaskId(display).takeIf { top ->
+                            top == r.task && r.helper.displayOfTask(top) == display &&
+                                DisplaySwitchPolicy.taskOwnedByTarget(
+                                    r.helper.packageOfTask(top), r.target.pkg, boundTask = true) &&
+                                PlanApplications.bind(app, r.target.pkg, r.target.label) == r.target
+                        }
+                    }
+                }, move = { r.helper.moveTask(it, Display.DEFAULT_DISPLAY) })
+            } catch (_: Exception) {
+                handoffResult = SecondaryPolicy.Handoff.UNCONFIRMED
             }
-            var postCheckOnMain = false
-            if (handoffResult != SecondaryPolicy.Handoff.CONFIRMED) {
-                delay(140L)
-                postCheckOnMain = runCatching {
-                    val top = r.helper.topTaskId(Display.DEFAULT_DISPLAY)
-                    top == r.task && r.helper.packageOfTask(top) == r.target.pkg
-                }.getOrDefault(false)
+            var postCheckOnMain = residesOnMain()
+            var waits = 0
+            while (!postCheckOnMain && waits < 8) {
+                delay(120L)
+                postCheckOnMain = residesOnMain()
+                waits++
             }
             val (confirmed, reason) = DisplaySwitchPolicy.evaluateMainHandoff(handoffResult, postCheckOnMain)
             if (confirmed) {
+                lastHandoffTask = r.task
+                lastHandoffPkg = r.target.pkg
+                userPrefersMain = true
+                primaryOnResume = true
+                revoked.set(true)
+                generation.incrementAndGet()
+                ControlBorder.registerDisplayGlow(r.displayId, false)
+                disconnect?.cancel()
+                disconnect = null
+                runCatching { r.helper.asBinder().unlinkToDeath(death, 0) }
+                route.compareAndSet(r, null)
+                if (owner.compareAndSet(this@SecondarySession, null)) {
+                    visible.value = false
+                    activeDisplayFlow.value = null
+                }
+                try {
+                    destroy(r.helper, r.displayId, r.output, r.target, move = false, task = r.task)
+                } finally {
+                    ControlBorder.releaseSecondary(r.displayId, app.cloud.plans.progress.value?.takeIf {
+                        it.taskId == taskId && it.running
+                    })
+                    revoked.set(false)
+                }
+                // A successful move can be followed by process death during Android's
+                // activity relaunch. Verify the foreground after releasing the old display.
+                val landed = DisplaySwitchPolicy.awaitMainTarget(
+                    active = { current() && app.phone.hub.shell.value === r.helper },
+                    top = {
+                        val task = runCatching { r.helper.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
+                        task.takeIf { it > 0 && (!automatic || it == r.task) && runCatching { r.helper.packageOfTask(it) }.getOrNull() == r.target.pkg }
+                    },
+                    launch = {
+                        // A transient missing top window during reconfiguration is not a cold start.
+                        val tasks = runCatching {
+                            r.helper.findTaskForPackage(r.target.pkg, android.os.Process.myUid() / 100000, Display.DEFAULT_DISPLAY)
+                        }.getOrNull()
+                        if (!automatic && tasks?.isEmpty() == true && current() && app.phone.hub.shell.value === r.helper)
+                            runCatching { r.helper.startAppOnMain(r.target.pkg, false) }
+                    },
+                    sleep = { delay(180L) },
+                )
+                if (landed == null) {
+                    lastHandoffTask = -1
+                    switchStateFlow.value = DisplaySwitchState.Failed(false, "主屏应用未稳定，已保留进度，请重新打开目标应用后继续。")
+                    return@withContext false
+                }
+                lastHandoffTask = landed
                 switchStateFlow.value = DisplaySwitchState.Succeeded(onSecondary = false, displayId = Display.DEFAULT_DISPLAY)
                 DevTraceLog.i("MikaSideDisplay", "switchToMainDisplay route=MAIN confirmed=true handoff=$handoffResult postCheck=$postCheckOnMain task=${r.task} pkg=${r.target.pkg}")
                 true
@@ -861,6 +1421,23 @@ internal class SecondarySession(
         val active = visible.asStateFlow()
         val activeDisplayId = activeDisplayFlow.asStateFlow()
         val switchState = switchStateFlow.asStateFlow()
+        fun mapPreviewPoint(viewX: Float, viewY: Float, viewW: Int, viewH: Int, displayW: Int, displayH: Int): Pair<Int, Int>? {
+            if (viewW <= 0 || viewH <= 0 || displayW <= 0 || displayH <= 0) return null
+            val x = ((viewX / viewW) * displayW).toInt().coerceIn(0, displayW - 1)
+            val y = ((viewY / viewH) * displayH).toInt().coerceIn(0, displayH - 1)
+            return x to y
+        }
+        fun tapPreview(x: Int, y: Int) = owner.get()?.previewTap(x, y) == true
+        fun previewBounds() = owner.get()?.currentBounds()
+        internal fun switchChannelMessage(status: BuiltinShellStatus, connected: Boolean): String = when (status) {
+            BuiltinShellStatus.NotPaired -> "本安装包的手机助手尚未连接，请在手机操作设置中配对或通过 USB 启动"
+            BuiltinShellStatus.WirelessDebuggingOff -> "无线调试已关闭，手机助手未连接"
+            BuiltinShellStatus.Connecting -> "手机助手仍在连接，连接完成后可重试"
+            BuiltinShellStatus.Paused -> "手机助手已暂停，请先恢复手机助手"
+            is BuiltinShellStatus.Failed -> "手机助手连接失败（${status.reason.name}），可在手机操作设置中重连"
+            BuiltinShellStatus.Running -> if (!connected) "手机助手连接已断开" else "助手已连接，当前任务或显示环境不支持切屏"
+        }
+
         internal fun reportPendingSwitch(toSecondary: Boolean) {
             switchStateFlow.value = DisplaySwitchState.Switching(toSecondary = toSecondary)
         }
@@ -870,6 +1447,8 @@ internal class SecondarySession(
         internal fun clearSwitchState() {
             switchStateFlow.value = DisplaySwitchState.Idle
         }
+        internal const val LOGIN_PREVIEW_HOLD =
+            "登录请先在副屏预览上完成。若画面全黑或无法输入，点「切到主屏」，完成后再交还副屏。"
         internal fun toggleDisplayLabel(onSecondary: Boolean): String = if (onSecondary) "切到主屏" else "切到副屏"
         fun requestPrimary() { owner.get()?.handBack() }
         fun changed(id: Int, type: Int, password: Boolean) { owner.get()?.event(id, type, password) }
@@ -889,6 +1468,31 @@ internal class SecondarySession(
 
 /** Pure policy helpers for confirmed main/secondary display transitions (unit-testable). */
 internal object DisplaySwitchPolicy {
+    fun retryFrame(status: Int, code: String, issued: Boolean, hasProof: Boolean, stage: String) =
+        status == 400 && code == "APP_FRAME_CHANGED" && !issued && !hasProof && stage == "PLAN"
+
+    // Do not count a transient foreground window or a replaced task as settled.
+    suspend fun awaitMainTarget(
+        active: () -> Boolean, top: () -> Int?, launch: () -> Unit, sleep: suspend () -> Unit,
+    ): Int? {
+        var previous: Int? = null
+        var stable = 0
+        var launched = false
+        repeat(24) { attempt ->
+            if (!active()) return null
+            val task = top()?.takeIf { it > 0 }
+            stable = if (task == null) 0 else if (task == previous) stable + 1 else 1
+            if (stable >= 5) return task
+            if (task == null && !launched && attempt >= 4 && active()) {
+                launched = true
+                launch()
+            }
+            previous = task
+            sleep()
+        }
+        return null
+    }
+
     fun evaluateMainHandoff(
         handoff: SecondaryPolicy.Handoff,
         postCheckOnMain: Boolean,
@@ -897,6 +1501,22 @@ internal object DisplaySwitchPolicy {
         handoff == SecondaryPolicy.Handoff.NOT_BOUND -> false to "副屏任务已不在绑定状态，未能迁回主屏"
         else -> false to "系统未确认应用已回到主屏，请手动打开目标应用或重试"
     }
+
+    fun taskOwnedByTarget(
+        packageOfTask: String?,
+        expectedPkg: String,
+        boundTask: Boolean,
+    ): Boolean = !packageOfTask.isNullOrBlank() &&
+        (packageOfTask == expectedPkg || boundTask)
+
+    fun taskResidesOnMain(
+        task: Int,
+        displayOfTask: Int,
+        packageOfTask: String?,
+        expectedPkg: String,
+        boundTask: Boolean = false,
+    ): Boolean = task > 0 && displayOfTask == Display.DEFAULT_DISPLAY &&
+        taskOwnedByTarget(packageOfTask, expectedPkg, boundTask)
 
     fun evaluateSecondaryPrecheck(
         shellReady: Boolean,
@@ -909,6 +1529,24 @@ internal object DisplaySwitchPolicy {
         !shellReady -> "内置 Shell 通道未就绪"
         !supported -> "当前设备不支持副屏活动"
         else -> null
+    }
+
+    /** Prefer the task that was just handed to Display 0, not another leftover task of the same package. */
+    fun chooseSecondaryTask(
+        rememberedTask: Int,
+        rememberedPkg: String?,
+        topMainTask: Int,
+        topMainPkg: String?,
+        foundTask: Int,
+        foundDisplay: Int,
+        expectedPkg: String,
+        secondaryDisplay: Int,
+    ): Int {
+        if (rememberedTask > 0 && rememberedPkg == expectedPkg) return rememberedTask
+        if (topMainTask > 0 && topMainPkg == expectedPkg) return topMainTask
+        if (foundTask > 0 && (foundDisplay == Display.DEFAULT_DISPLAY || foundDisplay == secondaryDisplay))
+            return foundTask
+        return -1
     }
 }
 
@@ -961,4 +1599,16 @@ internal object SecondaryGuard {
 
     fun verifyActionDisplay(boundDisplayId: Int, actionDisplayId: Int): Boolean =
         boundDisplayId > 0 && boundDisplayId == actionDisplayId
+}
+
+internal fun systemLinkAllowed(sourceSystem: Boolean, childSystem: Boolean, sourceSigner: String,
+    childSigner: String, until: Long, now: Long): Boolean =
+    sourceSystem && childSystem && sourceSigner.isNotBlank() && sourceSigner == childSigner && now < until
+
+// SurfaceFlinger uses unsigned decimal IDs, distinct from Android logical display IDs.
+internal fun secondarySurfaceId(listing: String, name: String): String? {
+    if (!Regex("""mika-(?:island|agent)-[0-9]+""").matches(name)) return null
+    val pattern = Regex("""Display ([0-9]+) \(Virtual display\): displayName="($name)"(?:\s.*)?""")
+    return listing.lineSequence().mapNotNull { pattern.matchEntire(it.trim())?.groupValues?.get(1) }
+        .singleOrNull()?.takeIf { it.toULongOrNull()?.let { id -> id > 0uL } == true }
 }

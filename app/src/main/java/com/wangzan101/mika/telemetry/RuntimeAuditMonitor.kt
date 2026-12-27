@@ -158,6 +158,7 @@ class RuntimeAuditMonitor(
                     model = pending?.model,
                     status = if (failed) "error" else "ok",
                     detail = "tool=${e.tool}",
+                    tsMs = e.atMs,
                 )
                 AuditEvent(
                     tsMs = e.atMs,
@@ -214,11 +215,12 @@ class RuntimeAuditMonitor(
         model: String? = null,
         status: String = "ok",
         detail: String? = null,
+        tsMs: Long = System.currentTimeMillis(),
     ) {
         val total = (perceiveMs + llmMs + actMs + waitMs).coerceAtLeast(0L)
         record(
             AuditEvent(
-                tsMs = System.currentTimeMillis(),
+                tsMs = tsMs,
                 kind = "op",
                 opName = "step.timing",
                 status = status,

@@ -76,7 +76,11 @@ internal object V33PlanGesture {
         if (!isShellAlive(shell) || points.isEmpty()) return false
         val total = durationMs.coerceIn(AntiBanController.TAP_DWELL_MIN_MS, 4_000L)
         val timedPoints = if (points.size == 1) {
-            listOf(TimedTouchPoint(points[0].first, points[0].second, 0L), TimedTouchPoint(points[0].first, points[0].second, total))
+            val (x, y) = points.single()
+            if (MainScreenTap.applies(displayId, total)) {
+                return MainScreenTap.send(requireNotNull(shell), x, y, total)
+            }
+            listOf(TimedTouchPoint(x, y, 0L), TimedTouchPoint(x, y, total))
         } else {
             val n = points.size
             points.mapIndexed { i, p ->
@@ -285,7 +289,13 @@ internal object V33PlanGesture {
                 val press = AntiBanController.randomTapDwellMs(antiBanOn, minPressFloor)
                 val detail = "coords=($x,$y) raw=($rawX,$rawY) jitter=(${x - rawX},${y - rawY}) dwell=${press}ms"
                 handoff()
-                if (preferShell && injectShellSingleStroke(shell, displayId, listOf(x to y), press)) {
+                val vdTap = displayId != Display.DEFAULT_DISPLAY && isShellAlive(shell) &&
+                    runCatching { shell!!.injectTap(displayId, x, y) }.getOrDefault(false)
+                if (vdTap) {
+                    route("shell_vd_tap")
+                    logGesture("tap", "shell_vd_tap", detail)
+                    true
+                } else if (preferShell && injectShellSingleStroke(shell, displayId, listOf(x to y), press)) {
                     route("shell_tap")
                     logGesture("tap", "shell_tap", detail)
                     if (displayId == Display.DEFAULT_DISPLAY) com.wangzan101.mika.capsule.ControlBorder.ripple(x, y)

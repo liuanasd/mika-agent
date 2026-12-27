@@ -10,8 +10,8 @@ package com.wangzan101.mika.cap.phone.a11y
  *   失败时再热降级回无障碍手势。
  */
 internal object TouchRoutePolicy {
-    const val MIN_GAME_PRESS_MS = 65L
-    const val MIN_GAME_DOUBLE_PRESS_MS = 55L
+    const val MIN_GAME_PRESS_MS = 120L
+    const val MIN_GAME_DOUBLE_PRESS_MS = 80L
     private const val MAX_CANVAS_NODES = 3
 
     private val CANVAS_MARKERS = listOf("SurfaceView", "GLSurfaceView", "TextureView", "Game")

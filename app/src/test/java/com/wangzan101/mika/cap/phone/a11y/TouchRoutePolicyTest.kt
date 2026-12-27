@@ -27,7 +27,7 @@ class TouchRoutePolicyTest {
     @Test fun enforcesMultiFrameHoldDurationInLandscapeAndGames() {
         assertEquals(TouchRoutePolicy.MIN_GAME_PRESS_MS, TouchRoutePolicy.effectivePressMs(28L, landscape = true, hasGameOrCanvasSurface = false))
         assertEquals(TouchRoutePolicy.MIN_GAME_PRESS_MS, TouchRoutePolicy.effectivePressMs(35L, landscape = false, hasGameOrCanvasSurface = true))
-        assertEquals(95L, TouchRoutePolicy.effectivePressMs(95L, landscape = true, hasGameOrCanvasSurface = true))
+        assertEquals(120L, TouchRoutePolicy.effectivePressMs(95L, landscape = true, hasGameOrCanvasSurface = true))
         assertEquals(30L, TouchRoutePolicy.effectivePressMs(30L, landscape = false, hasGameOrCanvasSurface = false))
     }
 }
